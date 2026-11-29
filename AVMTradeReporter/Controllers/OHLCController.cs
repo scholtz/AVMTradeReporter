@@ -84,13 +84,18 @@ namespace AVMTradeReporter.Controllers
         /// <param name="assetA">First asset id of the pair.</param>
         /// <param name="assetB">Second asset id of the pair.</param>
         /// <param name="resolution">TradingView resolution string (e.g. "1", "60", "1D").</param>
-        /// <param name="from">Range start, Unix timestamp (seconds).</param>
-        /// <param name="to">Range end, Unix timestamp (seconds).</param>
+        /// <param name="from">Range start, Unix timestamp (seconds). Ignored when <paramref name="countback"/> is given.</param>
+        /// <param name="to">Range end, Unix timestamp (seconds); exclusive when <paramref name="countback"/> is given.</param>
+        /// <param name="countback">
+        /// Optional (UDF): return the newest <c>countback</c> bars that start before <paramref name="to"/>,
+        /// however far back they lie (at most 5000). A chart asks for a number of bars; for a sparsely
+        /// traded pair a time window holds only a few of them.
+        /// </param>
         /// <param name="ct">Cancellation token.</param>
         [HttpGet("history")]
-        public async Task<IActionResult> GetHistory([FromQuery] ulong assetA, [FromQuery] ulong assetB, [FromQuery] string resolution, [FromQuery] long from, [FromQuery] long to, CancellationToken ct)
+        public async Task<IActionResult> GetHistory([FromQuery] ulong assetA, [FromQuery] ulong assetB, [FromQuery] string resolution, [FromQuery] long from, [FromQuery] long to, [FromQuery] int? countback, CancellationToken ct)
         {
-            var res = await _ohlcService.GetHistoryAsync(assetA, assetB, resolution, from, to, ct);
+            var res = await _ohlcService.GetHistoryAsync(assetA, assetB, resolution, from, to, countback, ct);
             return Ok(res);
         }
     }

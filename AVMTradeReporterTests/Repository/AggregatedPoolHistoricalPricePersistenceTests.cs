@@ -52,7 +52,7 @@ namespace AVMTradeReporterTests.Repository
             public object GetMarks() => throw new NotImplementedException();
             public object GetTimescaleMarks() => throw new NotImplementedException();
             public object GetQuotes(string symbols) => throw new NotImplementedException();
-            public Task<object> GetHistoryAsync(ulong assetA, ulong assetB, string resolution, long from, long to, CancellationToken ct) => throw new NotImplementedException();
+            public Task<object> GetHistoryAsync(ulong assetA, ulong assetB, string resolution, long from, long to, int? countback, CancellationToken ct) => throw new NotImplementedException();
             public Task<SymbolInfoDto> GetSymbolInfoAsync(string symbols, CancellationToken ct) => throw new NotImplementedException();
         }
 

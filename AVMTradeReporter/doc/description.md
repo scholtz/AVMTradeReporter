@@ -118,7 +118,7 @@ Authentication
   - GET /api/asset/image/{assetId} (asset image, embedded directly as an <img> src)
   - GET /api/Gossip/status (relay connectivity health check)
   - GET /api/Stats/dex (DefiLlama DEX stats adapter integration)
-  - GET /api/OHLC/* (TradingView UDF charting datafeed: config, time, symbols, symbol_info, search, marks, timescale_marks, quotes, history)
+  - GET /api/OHLC/* (TradingView UDF charting datafeed: config, time, symbols, symbol_info, search, marks, timescale_marks, quotes, history; history takes `countback` = the newest N bars before `to`, ignoring `from`)
   - GET /api/coingecko/* (GeckoTerminal / CoinGecko DEX integration: latest-block, asset, pair, events - polled by CoinGecko's indexer, which cannot sign ARC-14 tokens)
 
 Elasticsearch

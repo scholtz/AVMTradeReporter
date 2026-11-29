@@ -190,6 +190,33 @@ untrusted-with-established-price + still-unpriced bootstrap cases),
 never-priced asset for the bootstrap case it was actually testing, added a
 dedicated established-price-gets-guarded-too test).
 
+## OHLC history: a chart asks for a number of bars (`countback`), not a time window
+
+`GET /api/OHLC/history` takes the UDF parameter `countback`: the newest N bars that start
+before `to` (exclusive), whatever `from` says, at most `OHLCService.MaxHistoryBars` (5000);
+`/api/OHLC/config` says so with `supports_countback`. Without it the endpoint is the old time
+window (`from`..`to` inclusive, oldest first - with more than 5000 bars in the window that is
+the *oldest* 5000, so a client that wants the latest bars must send `countback`).
+
+2026-11-28 (issue #45): the chart of VOTE/FOLKS on the DEX was empty although 386 daily bars
+were stored. The TradingView library asks for ~330 bars and derived a window of
+"330 x resolution"; a pair that trades in 10-15 % of its 15 minute slots has 36 bars there, so
+the library asked for the rest, again and again: **60 history requests in 6 seconds for one
+chart load**, then the anonymous rate limit (60/min per IP) answered 429 and the widget showed
+"No data here". Dense series (anything against ALGO, the USD charts) fill the first window,
+which is why only cross pairs broke. The pair series itself was always stored: every trade
+writes the `-asset-` candles of its pair (`OHLCRepository.GetIntervalBuckets`), whatever the
+two assets are.
+
+Rules: the request / response of the endpoint are pure functions
+(`OHLCService.BuildHistoryRequest`, `BuildHistoryResponse`, `ResolveHistorySeries`), tested in
+`OhlcHistoryCountbackTests` (in the `ci.yml` filter). A countback request sorts newest first
+and must never get a lower time bound. For such a request "no_data" means "the history ends
+here" and the chart stops asking, so a search that failed answers "error"
+(`FailedSearchResponse`; only a missing index is no data) - a time window request keeps its
+old "no_data". Before raising or dropping the anonymous rate limit
+because "the chart needs it", count the chart's requests - one load should be a handful.
+
 ## TVL OHLC ticks are stamped with the compute time, never the pair's `LastUpdated`
 
 `AggregatedPoolRepository.RecomputeSingleAssetAsync` writes a TVL tick to

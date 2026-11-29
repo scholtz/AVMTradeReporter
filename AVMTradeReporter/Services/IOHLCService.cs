@@ -11,7 +11,7 @@ namespace AVMTradeReporter.Services
         object GetMarks();
         object GetTimescaleMarks();
         object GetQuotes(string symbols);
-        Task<object> GetHistoryAsync(ulong assetA, ulong assetB, string resolution, long from, long to, CancellationToken ct);
+        Task<object> GetHistoryAsync(ulong assetA, ulong assetB, string resolution, long from, long to, int? countback, CancellationToken ct);
         Task<SymbolInfoDto> GetSymbolInfoAsync(string symbols, CancellationToken ct);
         Task<decimal?> GetHistoricalPriceAsync(ulong assetId, TimeSpan ago, CancellationToken ct);
     }
