@@ -211,7 +211,10 @@ two assets are.
 Rules: the request / response of the endpoint are pure functions
 (`OHLCService.BuildHistoryRequest`, `BuildHistoryResponse`, `ResolveHistorySeries`), tested in
 `OhlcHistoryCountbackTests` (in the `ci.yml` filter). A countback request sorts newest first
-and must never get a lower time bound. Before raising or dropping the anonymous rate limit
+and must never get a lower time bound. For such a request "no_data" means "the history ends
+here" and the chart stops asking, so a search that failed answers "error"
+(`FailedSearchResponse`; only a missing index is no data) - a time window request keeps its
+old "no_data". Before raising or dropping the anonymous rate limit
 because "the chart needs it", count the chart's requests - one load should be a handful.
 
 ## TVL OHLC ticks are stamped with the compute time, never the pair's `LastUpdated`

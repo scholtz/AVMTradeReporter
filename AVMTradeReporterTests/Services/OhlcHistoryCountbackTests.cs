@@ -1,3 +1,5 @@
+using AVMTradeReporter.Controllers;
+using AVMTradeReporter.Model.DTO.OHLC;
 using AVMTradeReporter.Models.Data;
 using AVMTradeReporter.Services;
 using Elastic.Clients.Elasticsearch;
@@ -52,7 +54,26 @@ namespace AVMTradeReporterTests.Services
             Assert.That(range.Gte, Is.Null, "`from` must not limit a countback request");
             Assert.That(range.Gt, Is.Null);
             Assert.That(range.Lte, Is.Null, "`to` is exclusive when counting back");
-            Assert.That(range.Lt, Is.Not.Null);
+            Assert.That(Serialize(request), Does.Contain("\"lt\":\"2026-11-28T00:00:00"), "the upper bound is `to`");
+            Assert.That(Serialize(request), Does.Not.Contain("2026-11-25"), "`from` is not in the query");
+        }
+
+        [Test]
+        public void BothModes_FilterTheSeries_PairIntervalAndValuation()
+        {
+            foreach (var countback in new int?[] { null, 329 })
+            {
+                var pair = Serialize(OHLCService.BuildHistoryRequest(Vote, Folks, "15m", false, From, To, countback));
+                Assert.That(pair, Does.Contain($"\"assetIdA\":{{\"value\":{Vote}}}"), $"countback {countback}");
+                Assert.That(pair, Does.Contain($"\"assetIdB\":{{\"value\":{Folks}}}"), $"countback {countback}");
+                Assert.That(pair, Does.Contain("\"interval\":{\"value\":\"15m\"}"), $"countback {countback}");
+                Assert.That(pair, Does.Contain("\"inUSDValuation\":{\"value\":false}"), $"countback {countback}");
+                Assert.That(pair, Does.Contain("\"exists\""), "candles older than the valuation flag are pair candles");
+
+                var usd = Serialize(OHLCService.BuildHistoryRequest(Folks, Usdc, "1d", true, From, To, countback));
+                Assert.That(usd, Does.Contain("\"inUSDValuation\":{\"value\":true}"), $"countback {countback}");
+                Assert.That(usd, Does.Not.Contain("\"exists\""), $"countback {countback}");
+            }
         }
 
         [Test]
@@ -68,7 +89,70 @@ namespace AVMTradeReporterTests.Services
                 Assert.That(range.Gte, Is.Not.Null, $"countback {countback}");
                 Assert.That(range.Lte, Is.Not.Null, $"countback {countback}");
                 Assert.That(range.Lt, Is.Null, $"countback {countback}");
+                var json = Serialize(request);
+                Assert.That(json, Does.Contain("\"gte\":\"2026-11-25T00:00:00"), $"countback {countback}: lower bound is `from`");
+                Assert.That(json, Does.Contain("\"lte\":\"2026-11-28T00:00:00"), $"countback {countback}: upper bound is `to`");
             }
+        }
+
+        [Test]
+        public void Window_OfACountbackRequest_IgnoresFrom()
+        {
+            var to = new DateTimeOffset(To).ToUnixTimeSeconds();
+
+            // `from` after `to`, and a `from` no date can hold: neither matters when counting back.
+            Assert.That(OHLCService.ResolveHistoryWindow(to + 1000, to, true, out _, out var toDt), Is.Null);
+            Assert.That(toDt, Is.EqualTo(To));
+            Assert.That(OHLCService.ResolveHistoryWindow(long.MaxValue, to, true, out _, out _), Is.Null);
+            Assert.That(OHLCService.ResolveHistoryWindow(0, long.MaxValue, true, out _, out _)!.S, Is.EqualTo("error"));
+        }
+
+        [Test]
+        public void Window_OfATimeWindowRequest_NeedsFromBeforeTo()
+        {
+            var from = new DateTimeOffset(From).ToUnixTimeSeconds();
+            var to = new DateTimeOffset(To).ToUnixTimeSeconds();
+
+            Assert.That(OHLCService.ResolveHistoryWindow(from, to, false, out var fromDt, out var toDt), Is.Null);
+            Assert.That(fromDt, Is.EqualTo(From));
+            Assert.That(toDt, Is.EqualTo(To));
+            Assert.That(OHLCService.ResolveHistoryWindow(to, to, false, out _, out _)!.S, Is.EqualTo("no_data"));
+            Assert.That(OHLCService.ResolveHistoryWindow(to + 1, to, false, out _, out _)!.S, Is.EqualTo("no_data"));
+            Assert.That(OHLCService.ResolveHistoryWindow(long.MaxValue, to, false, out _, out _)!.S, Is.EqualTo("error"));
+            Assert.That(OHLCService.ResolveHistoryWindow(from, long.MinValue, false, out _, out _)!.S, Is.EqualTo("error"));
+        }
+
+        [Test]
+        public void FailedSearch_OfACountbackRequest_IsAnError_NotTheEndOfTheHistory()
+        {
+            // "no_data" tells a chart that counts back to stop asking: a search that failed must not say it.
+            Assert.That(OHLCService.FailedSearchResponse(true, 503).S, Is.EqualTo("error"));
+            Assert.That(OHLCService.FailedSearchResponse(true, 429).S, Is.EqualTo("error"));
+            Assert.That(OHLCService.FailedSearchResponse(true, null).S, Is.EqualTo("error"), "no HTTP answer at all (timeout)");
+            Assert.That(OHLCService.FailedSearchResponse(true, 404).S, Is.EqualTo("no_data"), "no index: nothing was ever stored");
+        }
+
+        [Test]
+        public void FailedSearch_OfATimeWindowRequest_StaysNoData()
+        {
+            Assert.That(OHLCService.FailedSearchResponse(false, 503).S, Is.EqualTo("no_data"));
+            Assert.That(OHLCService.FailedSearchResponse(false, null).S, Is.EqualTo("no_data"));
+        }
+
+        [Test]
+        public async Task Controller_PassesCountbackOn()
+        {
+            var service = new RecordingOhlcService();
+            var controller = new OHLCController(service, null!, null!);
+
+            await controller.GetHistory(Vote, Folks, "15", 100, 200, 329, CancellationToken.None);
+            await controller.GetHistory(Vote, Folks, "15", 100, 200, null, CancellationToken.None);
+
+            Assert.That(service.Calls, Is.EqualTo(new (ulong, ulong, string, long, long, int?)[]
+            {
+                (Vote, Folks, "15", 100, 200, 329),
+                (Vote, Folks, "15", 100, 200, null)
+            }));
         }
 
         [Test]
@@ -161,9 +245,39 @@ namespace AVMTradeReporterTests.Services
         {
             var service = new OHLCService(null!, null!, null!);
 
-            var config = (AVMTradeReporter.Model.DTO.OHLC.OHLCConfigDto)service.GetConfig();
+            var config = (OHLCConfigDto)service.GetConfig();
 
             Assert.That(config.Supports_Countback, Is.True);
+        }
+
+        /// <summary>The request as Elasticsearch receives it.</summary>
+        private static string Serialize(SearchRequest<OHLC> request)
+        {
+            var client = new ElasticsearchClient(new ElasticsearchClientSettings(new Uri("http://localhost:9200")));
+            using var stream = new MemoryStream();
+            client.RequestResponseSerializer.Serialize(request, stream);
+            return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+        }
+
+        private sealed class RecordingOhlcService : IOHLCService
+        {
+            public List<(ulong, ulong, string, long, long, int?)> Calls { get; } = new();
+
+            public Task<object> GetHistoryAsync(ulong assetA, ulong assetB, string resolution, long from, long to, int? countback, CancellationToken ct)
+            {
+                Calls.Add((assetA, assetB, resolution, from, to, countback));
+                return Task.FromResult<object>(new HistoryResponseDto { S = "no_data" });
+            }
+
+            public object GetConfig() => throw new NotImplementedException();
+            public long GetTime() => throw new NotImplementedException();
+            public Task<object?> GetSymbolAsync(string symbol, CancellationToken ct) => throw new NotImplementedException();
+            public Task<IEnumerable<object>> SearchAsync(string query, int limit, CancellationToken ct) => throw new NotImplementedException();
+            public object GetMarks() => throw new NotImplementedException();
+            public object GetTimescaleMarks() => throw new NotImplementedException();
+            public object GetQuotes(string symbols) => throw new NotImplementedException();
+            public Task<SymbolInfoDto> GetSymbolInfoAsync(string symbols, CancellationToken ct) => throw new NotImplementedException();
+            public Task<decimal?> GetHistoricalPriceAsync(ulong assetId, TimeSpan ago, CancellationToken ct) => throw new NotImplementedException();
         }
 
         private static OHLC Bar(DateTime start, decimal price) => new()

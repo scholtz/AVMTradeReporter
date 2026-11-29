@@ -274,14 +274,8 @@ namespace AVMTradeReporter.Services
 
             // A count of 0 or less is no count: the request is a plain time window.
             var byCount = countback is > 0;
-            if (!TryFromUnixSeconds(to, out var toDt)) return new HistoryResponseDto { S = "error", Error = "Invalid time range" };
-            // `from` is not used when counting back, so a client may send anything there.
-            var fromDt = DateTime.MinValue;
-            if (!byCount)
-            {
-                if (!TryFromUnixSeconds(from, out fromDt)) return new HistoryResponseDto { S = "error", Error = "Invalid time range" };
-                if (toDt <= fromDt) return new HistoryResponseDto { S = "no_data" };
-            }
+            var rejected = ResolveHistoryWindow(from, to, byCount, out var fromDt, out var toDt);
+            if (rejected != null) return rejected;
 
             var series = ResolveHistorySeries(assetA, assetB, wantsUsd, _usdReferenceAssetId);
             if (series == null) return new HistoryResponseDto { S = "no_data" };
@@ -290,10 +284,48 @@ namespace AVMTradeReporter.Services
             var request = BuildHistoryRequest(a, b, interval, wantsUsd, fromDt, toDt, countback);
             var search = await _elastic.SearchAsync<OHLC>(request, ct);
 
-            if (!search.IsValidResponse || search.Hits.Count == 0)
+            if (!search.IsValidResponse)
+                return FailedSearchResponse(byCount, search.ApiCallDetails?.HttpStatusCode);
+            if (search.Hits.Count == 0)
                 return new HistoryResponseDto { S = "no_data" };
 
             return BuildHistoryResponse(search.Documents, invert);
+        }
+
+        /// <summary>
+        /// The time bounds of a history request, or the answer that ends it early (the return
+        /// value): an error for a time a date cannot hold, "no_data" for an empty window.
+        /// <paramref name="from"/> is not looked at when counting back - the client's window is
+        /// only its guess of where the bars are, and it may lie anywhere.
+        /// </summary>
+        internal static HistoryResponseDto? ResolveHistoryWindow(long from, long to, bool byCount, out DateTime fromDt, out DateTime toDt)
+        {
+            fromDt = DateTime.MinValue;
+            if (!TryFromUnixSeconds(to, out toDt)) return new HistoryResponseDto { S = "error", Error = "Invalid time range" };
+            if (byCount) return null;
+            if (!TryFromUnixSeconds(from, out fromDt)) return new HistoryResponseDto { S = "error", Error = "Invalid time range" };
+            if (toDt <= fromDt) return new HistoryResponseDto { S = "no_data" };
+            return null;
+        }
+
+        /// <summary>
+        /// The answer when Elasticsearch did not answer the search.
+        /// <para>
+        /// Counting back, "no_data" means "no bar before <c>to</c>: the history ends here", and a
+        /// chart stops asking. A search that failed (timeout, 429, 503) must not say that, or one
+        /// hiccup shows "No data here" / cuts the older history off until the page is reloaded:
+        /// it is an error. Only a missing index (404: a network that never stored a candle) is
+        /// really no data.
+        /// </para>
+        /// <para>
+        /// A time window request keeps answering "no_data", as it always did: its clients look
+        /// for older bars themselves after an empty window.
+        /// </para>
+        /// </summary>
+        internal static HistoryResponseDto FailedSearchResponse(bool byCount, int? httpStatusCode)
+        {
+            if (!byCount || httpStatusCode == 404) return new HistoryResponseDto { S = "no_data" };
+            return new HistoryResponseDto { S = "error", Error = "History search failed" };
         }
 
         /// <summary>False for a value outside the range a date can hold (it used to throw: HTTP 500).</summary>

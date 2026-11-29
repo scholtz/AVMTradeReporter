@@ -18,8 +18,9 @@ namespace AVMTradeReporter.Model.DTO.OHLC
         [JsonPropertyName("supports_time")] public bool Supports_Time { get; set; }
         /// <summary>
         /// True when <c>history</c> honours the UDF <c>countback</c> parameter (the newest N bars
-        /// before <c>to</c>, whatever <c>from</c> says). A datafeed can then treat an empty answer
-        /// as the end of the history instead of paging back window by window.
+        /// before <c>to</c>, whatever <c>from</c> says). A datafeed can then treat a "no_data"
+        /// answer as the end of the history instead of paging back window by window (a search
+        /// that failed answers "error" for such a request, never "no_data").
         /// </summary>
         [JsonPropertyName("supports_countback")] public bool Supports_Countback { get; set; }
         [JsonPropertyName("supported_resolutions")] public string[] Supported_Resolutions { get; set; } = [];
