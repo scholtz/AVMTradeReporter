@@ -306,6 +306,7 @@ namespace AVMTradeReporter
             // Bucket selection lives in Middleware/ApiRateLimitPartitioner.cs; budgets come from
             // AppConfiguration.RateLimit (anonymous / authenticated / asset-image) and
             // AppConfiguration.CoinGecko.RateLimitPerMinute.
+            var rateLimitRejectionLog = new Middleware.RateLimitRejectionLog();
             builder.Services.AddRateLimiter(options =>
             {
                 options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -315,16 +316,9 @@ namespace AVMTradeReporter
 
                 options.OnRejected = async (context, cancellationToken) =>
                 {
-                    // Logged with the resolved client IP and the forwarded-for chain the proxy sent, so it is
-                    // visible when every visitor appears under the same address (load balancer not passing the
-                    // client IP, see docs/CLIENT_IP.md) and therefore shares a single bucket.
-                    var rejectedContext = context.HttpContext;
-                    rejectedContext.RequestServices.GetRequiredService<ILoggerFactory>()
-                        .CreateLogger("AVMTradeReporter.RateLimit")
-                        .LogWarning("Rate limit exceeded for {Path} from {ClientIp} (X-Original-For: {OriginalFor})",
-                            rejectedContext.Request.Path.Value,
-                            Middleware.ApiRateLimitPartitioner.ClientIp(rejectedContext),
-                            rejectedContext.Request.Headers["X-Original-For"].ToString());
+                    // sampled log line with the resolved client IP (see RateLimitRejectionLog / docs/CLIENT_IP.md)
+                    rateLimitRejectionLog.Record(context.HttpContext,
+                        context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AVMTradeReporter.RateLimit"));
                     context.HttpContext.Response.Headers.RetryAfter = "60";
                     context.HttpContext.Response.ContentType = "application/json";
                     await context.HttpContext.Response.WriteAsync(

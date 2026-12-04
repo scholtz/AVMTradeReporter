@@ -111,9 +111,11 @@ namespace AVMTradeReporter.Controllers
                 _logger.LogError(ex, "Upstream HTTP error retrieving asset image for id {AssetId}", assetId);
                 return StatusCode(502, new { error = "Failed to retrieve asset image from upstream" });
             }
-            catch (OperationCanceledException ex)
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Request canceled while retrieving asset image for id {AssetId}", assetId);
+                // The browser dropped the <img> request (page navigation / scroll): routine, a page embeds ~100
+                // icons, so no warning + stack trace per aborted icon. Nothing was cached for it.
+                _logger.LogDebug("Client aborted asset image request for id {AssetId}", assetId);
                 return StatusCode(499, new { error = "Request canceled" }); // 499 Client Closed Request (non-standard)
             }
             catch (Exception ex) when (!ClientDisconnectMiddleware.IsClientAbort(ex, HttpContext))

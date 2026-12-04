@@ -87,6 +87,30 @@ namespace AVMTradeReporterTests.Middleware
             Assert.That(config.RateLimit.AssetImagePerMinute, Is.GreaterThan(config.RateLimit.AnonymousPerMinute));
         }
 
+        private sealed class ManualTime : TimeProvider
+        {
+            public DateTimeOffset Now { get; set; } = new DateTimeOffset(2026, 12, 4, 12, 0, 0, TimeSpan.Zero);
+            public override DateTimeOffset GetUtcNow() => Now;
+        }
+
+        [Test]
+        public void RejectionLog_IsSampled_AndReportsSuppressedCount()
+        {
+            var time = new ManualTime();
+            var log = new RateLimitRejectionLog(time);
+
+            Assert.That(log.ShouldLog(out var first), Is.True, "the first rejection is logged");
+            Assert.That(first, Is.Zero);
+            for (var i = 0; i < 1000; i++)
+            {
+                Assert.That(log.ShouldLog(out _), Is.False, "a flood within the interval is not logged line by line");
+            }
+
+            time.Now += RateLimitRejectionLog.Interval;
+            Assert.That(log.ShouldLog(out var suppressed), Is.True);
+            Assert.That(suppressed, Is.EqualTo(1000));
+        }
+
         [Test]
         public void Budgets_AreConfigurable()
         {

@@ -30,8 +30,9 @@
 
         /// <summary>
         /// Writes via a unique temp file + rename, so concurrent requests for the same icon never observe (and serve,
-        /// with a week-long browser cache header) a half-written file, and two concurrent writers can't fail each
-        /// other with a sharing violation.
+        /// with a week-long browser cache header) a half-written file. On Linux the rename atomically replaces the
+        /// target even while it's being read; on Windows it fails while another request has the target open, which
+        /// is treated as "another writer/reader won" - the icon simply gets written on a later request.
         /// </summary>
         public async Task SaveImageAsync(string imageName, byte[] imageData)
         {
@@ -41,7 +42,14 @@
             try
             {
                 await File.WriteAllBytesAsync(tempPath, imageData);
-                File.Move(tempPath, filePath, overwrite: true);
+                try
+                {
+                    File.Move(tempPath, filePath, overwrite: true);
+                }
+                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && File.Exists(filePath))
+                {
+                    // target locked by a concurrent reader/writer (Windows) - see summary
+                }
             }
             finally
             {

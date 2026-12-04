@@ -454,8 +454,10 @@ for a bigger algorithmic change.
 placeholder included, for the full 7-day refresh interval.
 
 Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
-- Only a file passing `IsUsableImage` is an icon (trusted 7 days). The placeholder or a truncated
-  file is a negative entry, retried after `NegativeCacheRetryInterval` (1 h).
+- Only a file passing `IsUsableImage` (a PNG, by signature, that isn't the placeholder; no size
+  floor) is an icon (trusted 7 days). The placeholder or a non-PNG file is a negative entry,
+  retried after `NegativeCacheRetryInterval` (1 h). Unknown asset ids skip the providers and
+  persist nothing. Resolution is single-flight per asset.
 - `IAssetImageSource` implementations must rethrow `OperationCanceledException` when the request
   token is cancelled. A disconnecting client must never cause a placeholder write.
 - A failed refresh of a stale real icon keeps serving it and backs off (mtime bump), never

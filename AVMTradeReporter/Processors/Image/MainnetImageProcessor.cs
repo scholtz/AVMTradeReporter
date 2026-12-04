@@ -35,14 +35,30 @@ namespace AVMTradeReporter.Processors.Image
         public static readonly TimeSpan NegativeCacheRetryInterval = TimeSpan.FromHours(1);
 
         /// <summary>
-        /// Minimum plausible size for a real icon PNG, comfortably above the 68-byte 1x1
-        /// placeholder. Guards both the initial resolution and the staleness refresh against
-        /// writing a corrupt/truncated/near-empty download over a working cached file.
+        /// Smallest structurally valid PNG (signature + IHDR + IDAT + IEND chunks).
         /// </summary>
-        private const int MinUsableImageBytes = 256;
+        private const int MinPngBytes = 67;
 
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+        /// <summary>
+        /// A real icon: a PNG (every provider and cached file is one - Tinyman serves image/png, Pera's logo is
+        /// signature-checked) that isn't our placeholder. Guards both the initial resolution and the staleness
+        /// refresh against writing an error page / empty / garbage body over a working cached file. Deliberately no
+        /// "plausible size" floor beyond <see cref="MinPngBytes"/>: a simple flat logo can legitimately be a
+        /// ~150-byte PNG, and rejecting it would replace a real icon with the placeholder on every refresh.
+        /// </summary>
         public static bool IsUsableImage(byte[] data) =>
-            data.Length >= MinUsableImageBytes && !data.AsSpan().SequenceEqual(Placeholder);
+            data.Length >= MinPngBytes
+            && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature)
+            && !data.AsSpan().SequenceEqual(Placeholder);
+
+        /// <summary>
+        /// Upstream resolutions are serialized per asset (striped, bounded memory), so concurrent requests for an
+        /// expired entry don't all hit the providers and a failing request can't overwrite (or back-date) the icon a
+        /// succeeding one just saved. Cache hits never take a lock.
+        /// </summary>
+        private readonly SemaphoreSlim[] _resolveLocks = Enumerable.Range(0, 256).Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
         private readonly IAssetRepository _assetRepository;
         private readonly AppConfiguration _config;
@@ -93,31 +109,62 @@ namespace AVMTradeReporter.Processors.Image
             var n => n.ToString().ToLowerInvariant(),
         };
 
+        private readonly record struct CacheEntry(byte[] Data, bool IsIcon, DateTime? LastWriteUtc, bool IsFresh);
+
+        private async Task<CacheEntry> ReadCacheAsync(FilesystemImageLoader byIdLoader, string fsPath, DateTime now, CancellationToken cancellationToken)
+        {
+            var data = await byIdLoader.LoadImageAsync(fsPath, cancellationToken);
+            if (data.Length == 0)
+            {
+                return new CacheEntry(data, false, null, false);
+            }
+            var isIcon = IsUsableImage(data);
+            var lastWriteUtc = byIdLoader.GetLastWriteTimeUtc(fsPath);
+            var age = lastWriteUtc.HasValue ? now - lastWriteUtc.Value : TimeSpan.Zero;
+            // A real icon is trusted for a week; a placeholder (or a corrupt file) is only a negative-cache entry
+            // and is retried after a short interval. Files written by older versions that cached a transient
+            // failure as a placeholder for 7 days are healed by this too.
+            var ttl = isIcon ? RefreshInterval : NegativeCacheRetryInterval;
+            return new CacheEntry(data, isIcon, lastWriteUtc, age <= ttl);
+        }
+
         public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             var byIdLoader = new FilesystemImageLoader(Path.Combine(_imagesRoot, NetworkFolder));
             var fsPath = $"{assetId}.png";
-            var now = _timeProvider.GetUtcNow().UtcDateTime;
 
-            var imageFromSystem = await byIdLoader.LoadImageAsync(fsPath, cancellationToken);
-            var cachedIsUsable = IsUsableImage(imageFromSystem);
-            if (imageFromSystem.Length > 0)
+            var cached = await ReadCacheAsync(byIdLoader, fsPath, _timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+            if (cached.IsFresh)
             {
-                var lastWriteUtc = byIdLoader.GetLastWriteTimeUtc(fsPath);
-                var age = lastWriteUtc.HasValue ? now - lastWriteUtc.Value : TimeSpan.Zero;
-                // A real icon is trusted for a week; a placeholder (or a corrupt/truncated file) is only a
-                // negative-cache entry and is retried after a short interval. Files written by older versions
-                // that cached a transient failure as a placeholder for 7 days are healed by this too.
-                var ttl = cachedIsUsable ? RefreshInterval : NegativeCacheRetryInterval;
-                if (age <= ttl)
-                {
-                    return cachedIsUsable ? imageFromSystem : Placeholder;
-                }
-                // Expired: fall through to the same resolution logic used for a cache miss below.
-                // A usable imageFromSystem is kept as a fallback: if the fresh attempt fails or comes back
-                // too small/garbage, we keep serving the old-but-working icon rather than replacing it with junk.
+                return cached.IsIcon ? cached.Data : Placeholder;
             }
 
+            var gate = _resolveLocks[assetId % (ulong)_resolveLocks.Length];
+            await gate.WaitAsync(cancellationToken);
+            try
+            {
+                // Another request may have resolved this asset while we waited for the gate.
+                var now = _timeProvider.GetUtcNow().UtcDateTime;
+                cached = await ReadCacheAsync(byIdLoader, fsPath, now, cancellationToken);
+                if (cached.IsFresh)
+                {
+                    return cached.IsIcon ? cached.Data : Placeholder;
+                }
+                return await ResolveAsync(assetId, byIdLoader, fsPath, cached, now, cancellationToken);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        /// <summary>
+        /// Cache miss or expired entry: resolve from the unit-name cache (non-mainnet) or the providers (mainnet).
+        /// An expired real icon in <paramref name="cached"/> is kept as the fallback: if the fresh attempt fails or
+        /// comes back as garbage, the old-but-working icon keeps being served rather than replaced with junk.
+        /// </summary>
+        private async Task<byte[]> ResolveAsync(ulong assetId, FilesystemImageLoader byIdLoader, string fsPath, CacheEntry cached, DateTime now, CancellationToken cancellationToken)
+        {
             // Shared cache keyed by ASA unit name (ticker), stored on the images volume shared
             // between every network's deployment (see docs/ICON_SHARING.md). Populated by mainnet
             // resolutions below and consumed ONLY by non-mainnet deployments as a best-effort
@@ -130,6 +177,14 @@ namespace AVMTradeReporter.Processors.Image
             // - see docs/ICON_SHARING.md.
             var byUnitNameLoader = new FilesystemImageLoader(Path.Combine(_imagesRoot, "by-unitname"));
             var asset = await _assetRepository.GetAssetAsync(assetId, cancellationToken);
+            if (asset == null && !cached.IsIcon)
+            {
+                // Unknown, destroyed or (algod hiccup) unresolvable id: don't spend provider requests on it and
+                // don't persist anything. Otherwise a client walking random ids could make the server hammer
+                // Tinyman/Pera (getting our egress IP throttled, which breaks real icons) and fill the images
+                // volume with placeholder files. A transient lookup failure leaves no trace either.
+                return Placeholder;
+            }
             var unitNameKey = NormalizeUnitName(asset?.Params?.UnitName);
 
             if (!IsMainnet && unitNameKey != null)
@@ -146,7 +201,7 @@ namespace AVMTradeReporter.Processors.Image
             // non-mainnet deployments so we don't burn requests on ids that can never resolve
             // there, and don't poison the by-id cache with a placeholder before the by-unitname
             // fallback above ever gets a chance to be populated by the mainnet deployment.
-            if (IsMainnet)
+            if (IsMainnet && asset != null)
             {
                 foreach (var source in _mainnetSources)
                 {
@@ -166,14 +221,29 @@ namespace AVMTradeReporter.Processors.Image
             // for a request whose client already went away.
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (cachedIsUsable)
+            // The per-asset gate only covers this process; another API pod sharing the images volume may have
+            // written the file meanwhile. Never overwrite or back-date what it wrote.
+            if (byIdLoader.GetLastWriteTimeUtc(fsPath) != cached.LastWriteUtc)
+            {
+                var current = await byIdLoader.LoadImageAsync(fsPath, cancellationToken);
+                if (IsUsableImage(current))
+                {
+                    return current;
+                }
+                if (!cached.IsIcon)
+                {
+                    return Placeholder;
+                }
+            }
+
+            if (cached.IsIcon)
             {
                 // Staleness refresh found nothing usable (network failure, upstream throttling or still
                 // serving a placeholder, etc). Never let a failed refresh attempt destroy a working cached
                 // icon - keep serving the stale-but-valid one, and push its mtime so the next attempt happens
                 // after NegativeCacheRetryInterval instead of on every single request.
                 byIdLoader.SetLastWriteTimeUtc(fsPath, now - RefreshInterval + NegativeCacheRetryInterval);
-                return imageFromSystem;
+                return cached.Data;
             }
 
             if (IsMainnet)

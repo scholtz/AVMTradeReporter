@@ -1,6 +1,7 @@
 using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Processors.Image;
 using Microsoft.Extensions.Options;
+using Moq;
 
 namespace AVMTradeReporterTests.Image
 {
@@ -15,15 +16,20 @@ namespace AVMTradeReporterTests.Image
         private sealed class FakeSource : IAssetImageSource
         {
             private readonly Func<ulong, CancellationToken, byte[]> _load;
-            public int Calls { get; private set; }
-            public FakeSource(Func<ulong, CancellationToken, byte[]> load) { _load = load; }
+            private readonly TimeSpan _delay;
+            private int _calls;
+            public int Calls => _calls;
+            public FakeSource(Func<ulong, CancellationToken, byte[]> load, TimeSpan delay = default) { _load = load; _delay = delay; }
             public string Name => "fake";
-            public Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+            public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
             {
-                Calls++;
-                return Task.FromResult(_load(assetId, cancellationToken));
+                Interlocked.Increment(ref _calls);
+                if (_delay > TimeSpan.Zero) await Task.Delay(_delay, cancellationToken);
+                return _load(assetId, cancellationToken);
             }
         }
+
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
 
         private string _root = string.Empty;
 
@@ -40,15 +46,19 @@ namespace AVMTradeReporterTests.Image
             try { Directory.Delete(_root, recursive: true); } catch (IOException) { }
         }
 
-        private static byte[] RealIcon(int seed)
+        private static byte[] RealIcon(int seed, int length = 4000)
         {
-            var bytes = new byte[4000];
+            var bytes = new byte[length];
             new Random(seed).NextBytes(bytes);
+            PngSignature.CopyTo(bytes, 0);
             return bytes;
         }
 
         private MainnetImageProcessor Processor(params IAssetImageSource[] sources) =>
-            new MainnetImageProcessor(new MockAssetRepository(), Options.Create(new AppConfiguration()),
+            Processor(new MockAssetRepository(), sources);
+
+        private MainnetImageProcessor Processor(AVMTradeReporter.Repository.IAssetRepository repository, params IAssetImageSource[] sources) =>
+            new MainnetImageProcessor(repository, Options.Create(new AppConfiguration()),
                 logger: null, mainnetSources: sources, imagesRoot: _root);
 
         private string CacheFile(ulong assetId) => Path.Combine(_root, "mainnet-v1.0", $"{assetId}.png");
@@ -200,6 +210,68 @@ namespace AVMTradeReporterTests.Image
 
             Assert.That(image, Is.EqualTo(icon));
             Assert.That(source.Calls, Is.Zero);
+        }
+
+        [Test]
+        public async Task SmallButValidPngIcon_IsAcceptedAndKept()
+        {
+            // a flat logo can be a ~150-byte PNG; it must never be mistaken for "no icon" and replaced by the placeholder
+            var small = RealIcon(10, length: 150);
+            SeedCache(10, small, MainnetImageProcessor.RefreshInterval + TimeSpan.FromDays(1));
+            var source = new FakeSource((_, _) => small);
+
+            var image = await Processor(source).LoadImageAsync(10, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(small));
+            Assert.That(File.ReadAllBytes(CacheFile(10)), Is.EqualTo(small));
+        }
+
+        [Test]
+        public async Task UnknownAsset_SkipsProvidersAndPersistsNothing()
+        {
+            var repository = new Moq.Mock<AVMTradeReporter.Repository.IAssetRepository>();
+            repository.Setup(r => r.GetAssetAsync(It.IsAny<ulong>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((AVMTradeReporter.Model.Data.BiatecAsset?)null);
+            var source = new FakeSource((_, _) => RealIcon(11));
+
+            var image = await Processor(repository.Object, source).LoadImageAsync(18446744073709551000UL, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(source.Calls, Is.Zero, "random/unknown ids must not cost provider requests");
+            Assert.That(File.Exists(CacheFile(18446744073709551000UL)), Is.False, "random/unknown ids must not fill the images volume");
+        }
+
+        [Test]
+        public async Task IconWrittenByAnotherPodDuringLookup_IsNotOverwrittenByPlaceholder()
+        {
+            var otherPodsIcon = RealIcon(12);
+            SeedCache(12, MainnetImageProcessor.Placeholder, TimeSpan.FromHours(2));
+            var source = new FakeSource((_, _) =>
+            {
+                // another API pod sharing the volume resolves the icon while our provider call fails
+                File.WriteAllBytes(CacheFile(12), otherPodsIcon);
+                File.SetLastWriteTimeUtc(CacheFile(12), DateTime.UtcNow);
+                return Array.Empty<byte>();
+            });
+
+            var image = await Processor(source).LoadImageAsync(12, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(otherPodsIcon));
+            Assert.That(File.ReadAllBytes(CacheFile(12)), Is.EqualTo(otherPodsIcon));
+        }
+
+        [Test]
+        public async Task ConcurrentRequestsForAnExpiredEntry_ResolveUpstreamOnce()
+        {
+            var icon = RealIcon(13);
+            SeedCache(13, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(2));
+            var source = new FakeSource((_, _) => icon, delay: TimeSpan.FromMilliseconds(200));
+            var processor = Processor(source);
+
+            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => processor.LoadImageAsync(13, CancellationToken.None)));
+
+            Assert.That(results, Has.All.EqualTo(icon));
+            Assert.That(source.Calls, Is.EqualTo(1));
         }
 
         [Test]

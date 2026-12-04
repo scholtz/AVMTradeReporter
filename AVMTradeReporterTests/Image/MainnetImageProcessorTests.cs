@@ -74,6 +74,8 @@ namespace AVMTradeReporterTests.Image
             Assert.That(imageData.Length < 1000, Is.True, "Image data should not be empty");
         }
 
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
         private static string CacheFilePath(ulong assetId) =>
             Path.Combine(AppContext.BaseDirectory, "images", "mainnet-v1.0", $"{assetId}.png");
 
@@ -87,6 +89,7 @@ namespace AVMTradeReporterTests.Image
             ulong assetId = 246516580;
             var wrongImage = new byte[2000];
             new Random(1).NextBytes(wrongImage);
+            PngSignature.CopyTo(wrongImage, 0);
 
             var path = CacheFilePath(assetId);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -110,6 +113,7 @@ namespace AVMTradeReporterTests.Image
             ulong assetId = 999999999;
             var oldImage = new byte[2000];
             new Random(2).NextBytes(oldImage);
+            PngSignature.CopyTo(oldImage, 0); // a real (PNG) icon, so a failed refresh must keep it
 
             var path = CacheFilePath(assetId);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);

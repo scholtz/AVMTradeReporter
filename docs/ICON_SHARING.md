@@ -40,7 +40,7 @@ Two subdirectories:
    written to `by-unitname`, so it doesn't block a future real resolution for that ticker).
    The placeholder is a **negative-cache entry**, not an icon: it's retried after
    `MainnetImageProcessor.NegativeCacheRetryInterval` (1 hour), and so is any cached file that
-   fails `IsUsableImage` (truncated/corrupt). A request whose client disconnects mid-lookup
+   fails `IsUsableImage` (not a PNG, e.g. an error body). A request whose client disconnects mid-lookup
    never writes anything (cancellation propagates out of the providers).
 
    2026-12-04 (AVMTradeReporter#47): ALGO (0) and USDC (31566704) showed no icon on production.
@@ -92,9 +92,14 @@ eventually propagates here too.
 
 The refresh is fail-safe in both directions:
 
-- A fresh result only replaces the cached file if it passes `IsUsableImage` (at least
-  `MinUsableImageBytes` = 256 bytes and not the 1x1 placeholder) - a failed HTTP call, a 404, or a
-  truncated/corrupt download never overwrites a working cached icon.
+- A fresh result only replaces the cached file if it passes `IsUsableImage` (a PNG, by signature,
+  that isn't the 1x1 placeholder; no size floor, since flat logos can be ~150-byte PNGs) - a failed
+  HTTP call, a 404, or an error/garbage body never overwrites a working cached icon.
+- Upstream resolution is serialized per asset (striped `SemaphoreSlim`s), so concurrent requests
+  for an expired entry query the providers once. Before writing a placeholder or back-dating an
+  mtime, the processor checks whether another pod on the shared volume wrote the file meanwhile.
+- Ids the asset repository doesn't know (null: nonexistent/destroyed) never reach the providers
+  and leave no file, so walking random ids can't amplify into provider traffic or volume usage.
 - If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served (not the
   placeholder), and its mtime is moved so the next attempt happens after
   `NegativeCacheRetryInterval` rather than on every request.
