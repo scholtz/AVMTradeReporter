@@ -50,7 +50,8 @@ namespace AVMTradeReporter.Middleware
                 : null;
             if (!string.IsNullOrWhiteSpace(address))
             {
-                return FixedWindow($"auth:{address}", limits.AuthenticatedPerMinute);
+                // sending a token must never shrink a caller's budget, whatever the configuration says
+                return FixedWindow($"auth:{address}", Math.Max(limits.AuthenticatedPerMinute, limits.AnonymousPerMinute));
             }
 
             return FixedWindow($"anon:{clientIp}", limits.AnonymousPerMinute);

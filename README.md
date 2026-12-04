@@ -118,13 +118,15 @@ security scheme — recommended client libraries are `arc14`/`arc76`/`algosdk`
 (JS/TS) or the `Algorand4` .NET SDK.
 
 **Rate limits** (fixed 1-minute windows, configurable under
-`AppConfiguration:RateLimit`): 60 requests/minute for unauthenticated callers
-(partitioned by client IP), 300 requests/minute for callers presenting a valid
+`AppConfiguration:RateLimit`): 600 requests/minute for unauthenticated callers
+(partitioned by client IP), 600 requests/minute for callers presenting a valid
 ARC-14 token (partitioned by their verified Algorand address), and own per-IP
-buckets for `/api/asset/image/*` (3000/min: pages embed dozens of icons) and
+buckets for `/api/asset/image/*` (20000/min: pages embed dozens of icons) and
 `/api/coingecko/*` (`CoinGecko:RateLimitPerMinute`). Exceeding the limit
 returns `429` with a `Retry-After` header. `/health` is exempt. Per-IP buckets
-need the real client IP to reach the pod; see [docs/CLIENT_IP.md](docs/CLIENT_IP.md).
+need the real client IP to reach the pod, which currently does NOT happen (all
+visitors share one bucket; the anonymous/image budgets are sized for that as an
+interim) - see [docs/CLIENT_IP.md](docs/CLIENT_IP.md).
 
 **Health check**: `GET /health` returns a standard
 Healthy/Degraded/Unhealthy JSON report (Elasticsearch, Redis, asset-cache,

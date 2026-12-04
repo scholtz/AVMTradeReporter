@@ -578,7 +578,7 @@ namespace AVMTradeReporter.Model.Configuration
 
         /// <summary>
         /// Requests per minute and client IP accepted by <c>/api/coingecko/*</c> (own rate limit bucket, separate from
-        /// the 60/min anonymous budget of the rest of the API).
+        /// the anonymous budget of the rest of the API, see RateLimitConfiguration).
         /// </summary>
         public int RateLimitPerMinute { get; set; } = 1200;
 

@@ -202,7 +202,7 @@ the *oldest* 5000, so a client that wants the latest bars must send `countback`)
 were stored. The TradingView library asks for ~330 bars and derived a window of
 "330 x resolution"; a pair that trades in 10-15 % of its 15 minute slots has 36 bars there, so
 the library asked for the rest, again and again: **60 history requests in 6 seconds for one
-chart load**, then the anonymous rate limit (60/min per IP) answered 429 and the widget showed
+chart load**, then the anonymous rate limit (60/min at the time) answered 429 and the widget showed
 "No data here". Dense series (anything against ALGO, the USD charts) fill the first window,
 which is why only cross pairs broke. The pair series itself was always stored: every trade
 writes the `-asset-` candles of its pair (`OHLCRepository.GetIntervalBuckets`), whatever the
@@ -474,10 +474,12 @@ Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
 The same incident showed the image endpoint inside the 60/min anonymous rate-limit bucket (one
 page embeds dozens of icons, so ~50 icon requests already got 429). It now has its own bucket
 (`AppConfiguration:RateLimit:AssetImagePerMinute`; partition logic in
-`Middleware/ApiRateLimitPartitioner.cs`). Whether the Hetzner LB passes the real client IP is
-**unverified**: an early "different IP also got 429" test reused the same egress IP and proved
-nothing. Check `/api/diagnostics/client-ip` from two networks (docs/CLIENT_IP.md) before
-changing budgets or claiming buckets are shared.
+`Middleware/ApiRateLimitPartitioner.cs`). The Hetzner LB path does **not** preserve the client
+IP (verified 2026-12-04 via `/api/diagnostics/client-ip`: every caller resolves to the LB/node
+address `188.34.137.167`), so every per-IP bucket is site-wide. Anonymous (600) and image (20000)
+defaults are interim values sized for that. Once proxy protocol (docs/CLIENT_IP.md) is in place,
+re-verify and lower them. Note: an earlier test via the web-fetch tool proved nothing - it egresses
+from the same IP as the local machine.
 
 ## Kubernetes rollout config (all `k8s/*/deployment-api*.yaml`)
 
