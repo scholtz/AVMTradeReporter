@@ -419,7 +419,10 @@ namespace AVMTradeReporter.Processors.Image
                 foreach (var source in _mainnetSources)
                 {
                     var lookup = await source.LoadImageAsync(assetId, cancellationToken);
-                    if (lookup.Status == AssetImageLookupStatus.Found && IsUsableImage(lookup.Image))
+                    // Replacing an existing icon needs the old size floor too: a provider's generic tiny "no logo" PNG or
+                    // a cut-off body must never overwrite a working icon. A first resolution accepts small PNGs.
+                    if (lookup.Status == AssetImageLookupStatus.Found && IsUsableImage(lookup.Image)
+                        && (!cached.IsIcon || lookup.Image.Length >= MinLegacyIconBytes))
                     {
                         if (!await byIdLoader.SaveImageAsync(fsPath, lookup.Image))
                         {
@@ -451,7 +454,10 @@ namespace AVMTradeReporter.Processors.Image
                     var sharedImage = await byUnitNameLoader.LoadImageAsync($"{unitNameKey}.png", cancellationToken);
                     if (IsUsableImage(sharedImage))
                     {
-                        await byIdLoader.SaveImageAsync(fsPath, sharedImage);
+                        if (!await byIdLoader.SaveImageAsync(fsPath, sharedImage))
+                        {
+                            BackOff(assetId, CacheWriteFailureRetryInterval); // volume full/read-only
+                        }
                         return sharedImage;
                     }
                 }

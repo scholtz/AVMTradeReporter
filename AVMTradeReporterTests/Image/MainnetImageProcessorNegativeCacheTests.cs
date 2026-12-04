@@ -291,6 +291,20 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task TinyProviderPng_NeverOverwritesAWorkingCachedIcon()
+        {
+            var goodIcon = RealIcon(44);
+            SeedCache(915, goodIcon, TimeSpan.FromDays(8));
+            var tiny = RealIcon(45, length: 90); // e.g. a provider's generic 1x1 "no logo" PNG, or a cut-off body
+            var processor = Processor(new FakeSource(AssetImageLookup.Found(tiny)));
+
+            await processor.GetImageAsync(915, CancellationToken.None);
+            await processor.WhenResolvedAsync(915);
+
+            Assert.That(File.ReadAllBytes(CacheFile(915)), Is.EqualTo(goodIcon));
+        }
+
+        [Test]
         public async Task FoundIconThatCannotBeCached_IsNotReDownloadedOnEveryView()
         {
             // the cache target is a directory, so every save fails (stands in for a full/read-only volume)
