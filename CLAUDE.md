@@ -202,7 +202,7 @@ the *oldest* 5000, so a client that wants the latest bars must send `countback`)
 were stored. The TradingView library asks for ~330 bars and derived a window of
 "330 x resolution"; a pair that trades in 10-15 % of its 15 minute slots has 36 bars there, so
 the library asked for the rest, again and again: **60 history requests in 6 seconds for one
-chart load**, then the anonymous rate limit (60/min per IP) answered 429 and the widget showed
+chart load**, then the anonymous rate limit (60/min at the time) answered 429 and the widget showed
 "No data here". Dense series (anything against ALGO, the USD charts) fill the first window,
 which is why only cross pairs broke. The pair series itself was always stored: every trade
 writes the `-asset-` candles of its pair (`OHLCRepository.GetIntervalBuckets`), whatever the
