@@ -117,6 +117,18 @@ namespace AVMTradeReporterTests.Middleware
             var limits = new RateLimitConfiguration();
 
             Assert.That(limits.AuthenticatedPerMinute, Is.GreaterThanOrEqualTo(limits.AnonymousPerMinute));
+
+            // enforced in code too, not only by the defaults
+            var config = new AppConfiguration { RateLimit = new RateLimitConfiguration { AnonymousPerMinute = 5, AuthenticatedPerMinute = 2 } };
+            var partition = ApiRateLimitPartitioner.GetPartition(Request("/api/pool", authenticatedAddress: "ADDR"), config);
+            using var limiter = partition.Factory(partition.PartitionKey);
+            var admitted = 0;
+            for (var i = 0; i < 10; i++)
+            {
+                using var lease = limiter.AttemptAcquire();
+                if (lease.IsAcquired) admitted++;
+            }
+            Assert.That(admitted, Is.EqualTo(5));
         }
 
         [Test]
