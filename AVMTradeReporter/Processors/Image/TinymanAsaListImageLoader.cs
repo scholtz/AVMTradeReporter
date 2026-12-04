@@ -1,38 +1,56 @@
-﻿using System.Net;
+﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Net;
 
 namespace AVMTradeReporter.Processors.Image
 {
-    public class TinymanAsaListImageLoader
+    public class TinymanAsaListImageLoader : IAssetImageSource
     {
-        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+        private readonly ILogger _logger;
+
+        public TinymanAsaListImageLoader(ILogger? logger = null)
+        {
+            _logger = logger ?? NullLogger.Instance;
+        }
+
+        public string Name => "tinyman";
+
+        public async Task<AssetImageLookup> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             try
             {
                 var remoteUrl = $"https://asa-list.tinyman.org/assets/{assetId}/icon.png";
-                using var httpClient = new HttpClient();
-                //httpClient.DefaultRequestHeaders.Accept.Add(new System.Net.Http.Headers.MediaTypeWithQualityHeaderValue("image/png"));
-                using var response = await httpClient.GetAsync(remoteUrl, cancellationToken);
+                using var response = await ImageHttpClient.Instance.GetAsync(remoteUrl, cancellationToken);
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
-                    return Array.Empty<byte>();
+                    // not in Tinyman's list - says nothing about whether the asset exists
+                    return AssetImageLookup.NotFound;
                 }
-                // check if the content type is image/png
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.LogWarning("Tinyman icon lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
+                    return AssetImageLookup.Failed;
+                }
                 if (response.Content.Headers.ContentType?.MediaType != "image/png")
                 {
-                    return Array.Empty<byte>();
+                    // Tinyman answers an unlisted id with its SPA page (200 text/html), not a 404 - like a 404 it says
+                    // nothing about whether the asset exists or has an icon elsewhere.
+                    return AssetImageLookup.NotFound;
                 }
 
-                return await response.Content.ReadAsByteArrayAsync();
+                return AssetImageLookup.Found(await response.Content.ReadAsByteArrayAsync(cancellationToken));
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return Array.Empty<byte>();
+                throw;
             }
-        }
-        public Task SaveImageAsync(string imageName, byte[] imageData)
-        {
-            throw new NotImplementedException("Saving images to tinyman ASA list is not implemented.");
+            catch (Exception ex)
+            {
+                // includes HttpClient timeouts (TaskCanceledException without our token being cancelled)
+                _logger.LogWarning(ex, "Tinyman icon lookup for asset {AssetId} failed", assetId);
+                return AssetImageLookup.Failed;
+            }
         }
     }
 }

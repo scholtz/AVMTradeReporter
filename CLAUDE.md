@@ -446,6 +446,39 @@ If bulk startup ever needs to be faster again: `BulkInitDegreeOfParallelism`
 is the first knob to turn (raise it, watch ES/Redis load), before reaching
 for a bigger algorithmic change.
 
+## Asset icons: a failed lookup is a short-lived negative entry, never a cached icon
+
+2026-12-04 (#47): ALGO and USDC had no icon on production. `/api/asset/image/{id}` served the
+68-byte 1x1 placeholder from the images PV. A transient failure (client abort, Tinyman/Pera
+429/5xx/timeout) had written the placeholder, and the cache-hit path served *any* cached file,
+placeholder included, for the full 7-day refresh interval.
+
+Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
+- Only a file passing `IsUsableImage` is an icon (trusted 7 days, then stale-while-revalidate):
+  not a placeholder, and either a PNG by signature (no size floor) or any body >= 256 bytes (a
+  superset of the old rule, so legacy JPEG/WebP bodies cached by older versions stay icons).
+- A miss is cached by the providers' typed outcome: Failed → `Placeholder` (1 h), NoIcon →
+  `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids) plus an
+  in-memory 1-hour marker. A failed lookup where nothing confirmed the asset exists, for an id with
+  no cache file, is only remembered in memory (1 h). Separate resolve budgets for new ids vs ids with a cache file.
+- Resolution is single-flight per asset id on its own timeout, never on the request token: a
+  disconnecting client stops waiting but can't cause a placeholder write. Any exception persists
+  nothing. A process-wide `AssetImageResolvesPerMinute` budget bounds upstream work.
+- On mainnet, don't call `IAssetRepository.GetAssetAsync` before a provider has found an icon:
+  it persists a tombstone for every unknown id.
+- A failed refresh of a stale real icon keeps serving it and backs off **in memory**. Never
+  fake the mtime: a backed-off icon must stay "stale" so it keeps the short Cache-Control.
+- Cache writes are temp-file (`.tmp/`, swept when the processor singleton is first created, i.e. on
+  the first image request) + rename and never throw.
+
+The same incident showed the image endpoint inside the 60/min anonymous rate-limit bucket (one
+page embeds dozens of icons, so ~50 icon requests already got 429). It now has its own bucket
+(`AppConfiguration:RateLimit:AssetImagePerMinute`; partition logic in
+`Middleware/ApiRateLimitPartitioner.cs`). Whether the Hetzner LB passes the real client IP is
+**unverified**: an early "different IP also got 429" test reused the same egress IP and proved
+nothing. Check `/api/diagnostics/client-ip` from two networks (docs/CLIENT_IP.md) before
+changing budgets or claiming buckets are shared.
+
 ## Kubernetes rollout config (all `k8s/*/deployment-api*.yaml`)
 
 Every API Deployment (`k8s/main/deployment-api.yaml`,

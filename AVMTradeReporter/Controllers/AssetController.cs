@@ -91,23 +91,31 @@ namespace AVMTradeReporter.Controllers
             {
                 var cancellationToken = HttpContext.RequestAborted;
 
-                var data = await _imageProcessor.LoadImageAsync(assetId, cancellationToken);
-                if (data.Length > 100)
+                var image = await _imageProcessor.GetImageAsync(assetId, cancellationToken);
+                if (image.IsIcon && !image.IsStale)
                 {
                     // add cache headers to cache for 1 week
-                    Response.Headers["Cache-Control"] = "public,max-age=604800"; // 1
+                    Response.Headers["Cache-Control"] = "public,max-age=604800";
                     Response.Headers["Expires"] = DateTime.UtcNow.AddDays(7).ToString("R");
                 }
-                return File(data, "image/png");
+                else
+                {
+                    // A placeholder ("no icon right now", retried server-side) or a stale icon being refreshed in the
+                    // background: don't let browsers or intermediate caches pin it for a week.
+                    Response.Headers["Cache-Control"] = "public,max-age=300";
+                }
+                return File(image.Data, "image/png");
             }
             catch (HttpRequestException ex)
             {
                 _logger.LogError(ex, "Upstream HTTP error retrieving asset image for id {AssetId}", assetId);
                 return StatusCode(502, new { error = "Failed to retrieve asset image from upstream" });
             }
-            catch (OperationCanceledException ex)
+            catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Request canceled while retrieving asset image for id {AssetId}", assetId);
+                // The browser dropped the <img> request (page navigation / scroll): routine, a page embeds ~100
+                // icons, so no warning + stack trace per aborted icon. Nothing was cached for it.
+                _logger.LogDebug("Client aborted asset image request for id {AssetId}", assetId);
                 return StatusCode(499, new { error = "Request canceled" }); // 499 Client Closed Request (non-standard)
             }
             catch (Exception ex) when (!ClientDisconnectMiddleware.IsClientAbort(ex, HttpContext))

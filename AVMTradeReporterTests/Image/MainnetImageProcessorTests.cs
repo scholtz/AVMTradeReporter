@@ -74,6 +74,9 @@ namespace AVMTradeReporterTests.Image
             Assert.That(imageData.Length < 1000, Is.True, "Image data should not be empty");
         }
 
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        private static readonly byte[] IendTrailer = { 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82 };
+
         private static string CacheFilePath(ulong assetId) =>
             Path.Combine(AppContext.BaseDirectory, "images", "mainnet-v1.0", $"{assetId}.png");
 
@@ -87,6 +90,8 @@ namespace AVMTradeReporterTests.Image
             ulong assetId = 246516580;
             var wrongImage = new byte[2000];
             new Random(1).NextBytes(wrongImage);
+            PngSignature.CopyTo(wrongImage, 0);
+            IendTrailer.CopyTo(wrongImage, wrongImage.Length - IendTrailer.Length);
 
             var path = CacheFilePath(assetId);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -96,6 +101,9 @@ namespace AVMTradeReporterTests.Image
             var processor = CreateProcessor();
             using var cancellationTokenSource = new CancellationTokenSource();
 
+            // stale-while-revalidate: the stale icon is served once more while the refresh runs in the background
+            await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
+            await processor.WhenResolvedAsync(assetId);
             var imageData = await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
 
             Assert.That(imageData, Is.Not.EqualTo(wrongImage), "Stale wrong icon should have been replaced by a fresh resolution");
@@ -110,6 +118,8 @@ namespace AVMTradeReporterTests.Image
             ulong assetId = 999999999;
             var oldImage = new byte[2000];
             new Random(2).NextBytes(oldImage);
+            PngSignature.CopyTo(oldImage, 0); // a real (PNG) icon, so a failed refresh must keep it
+            IendTrailer.CopyTo(oldImage, oldImage.Length - IendTrailer.Length);
 
             var path = CacheFilePath(assetId);
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -119,6 +129,8 @@ namespace AVMTradeReporterTests.Image
             var processor = CreateProcessor();
             using var cancellationTokenSource = new CancellationTokenSource();
 
+            await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
+            await processor.WhenResolvedAsync(assetId);
             var imageData = await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
 
             Assert.That(imageData, Is.EqualTo(oldImage), "Old cached icon should be kept when refresh finds nothing usable");

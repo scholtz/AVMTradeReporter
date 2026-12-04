@@ -1,4 +1,4 @@
-using AVMTradeReporter.Model.Configuration;
+﻿using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Models.Data.Enums;
 using Microsoft.Extensions.Configuration;
 
@@ -38,7 +38,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
         public void RateLimit_IsLargerThanTheAnonymousBudgetOfTheRestOfTheApi()
         {
             // the indexer polls latest-block + events about every 2 s = 60 requests/min before asset/pair lookups
-            Assert.That(new CoinGeckoConfiguration().RateLimitPerMinute, Is.GreaterThan(120));
+            Assert.That(new CoinGeckoConfiguration().RateLimitPerMinute, Is.GreaterThan(Math.Max(120, 2 * new RateLimitConfiguration().AnonymousPerMinute)));
         }
     }
 }

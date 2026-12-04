@@ -1,67 +1,87 @@
-﻿using System.Net;
+﻿using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Net;
 using System.Net.Http.Headers;
-using System.Text.RegularExpressions;
 
 namespace AVMTradeReporter.Processors.Image
 {
-    public class PeraImageLoader
+    public class PeraImageLoader : IAssetImageSource
     {
+        private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+
+        private readonly ILogger _logger;
+
         class AssetData
         {
             public string Logo { get; set; } = string.Empty;
         }
-        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+
+        public PeraImageLoader(ILogger? logger = null)
+        {
+            _logger = logger ?? NullLogger.Instance;
+        }
+
+        public string Name => "pera";
+
+        public async Task<AssetImageLookup> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             try
             {
-                // load asset information from https://mainnet.api.perawallet.app/v1/public/assets/{assetId}/
-                // from loaded json load logo {logo:"url"}
-                // load image from url
+                // asset metadata from Pera's public API carries the logo URL: {"logo":"https://..."}
                 var url = $"https://mainnet.api.perawallet.app/v1/public/assets/{assetId}/";
-                using var httpClient = new HttpClient();
-                httpClient.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                var response = await httpClient.GetAsync(url, cancellationToken);
+                using var request = new HttpRequestMessage(HttpMethod.Get, url);
+                request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                using var response = await ImageHttpClient.Instance.SendAsync(request, cancellationToken);
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return AssetImageLookup.NotFound;
+                }
                 if (!response.IsSuccessStatusCode)
                 {
-                    return Array.Empty<byte>();
+                    _logger.LogWarning("Pera asset lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
+                    return AssetImageLookup.Failed;
                 }
                 var json = await response.Content.ReadAsStringAsync(cancellationToken);
                 var data = Newtonsoft.Json.JsonConvert.DeserializeObject<AssetData>(json);
                 if (data == null || string.IsNullOrEmpty(data.Logo))
                 {
-                    return Array.Empty<byte>();
+                    // Pera knows the asset, it just has no logo
+                    return AssetImageLookup.NoIcon;
                 }
-                var logoUrl = data.Logo;
-                // Validate URL format
-                if (!Uri.TryCreate(logoUrl, UriKind.Absolute, out var logoUri) || !logoUri.IsAbsoluteUri)
+                if (!Uri.TryCreate(data.Logo, UriKind.Absolute, out var logoUri) || (logoUri.Scheme != Uri.UriSchemeHttps && logoUri.Scheme != Uri.UriSchemeHttp))
                 {
-                    return Array.Empty<byte>();
+                    return AssetImageLookup.NoIcon;
                 }
-                // Load image from URL
-                var imageResponse = await httpClient.GetAsync(logoUri, cancellationToken);
+                using var imageResponse = await ImageHttpClient.Instance.GetAsync(logoUri, cancellationToken);
+                if (imageResponse.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+                {
+                    // logo object removed: it won't come back by retrying. (403 is deliberately NOT here: CDNs/WAFs
+                    // also answer 403 when they throttle or block us, which is transient.)
+                    return AssetImageLookup.NoIcon;
+                }
                 if (!imageResponse.IsSuccessStatusCode)
                 {
-                    return Array.Empty<byte>();
+                    _logger.LogWarning("Pera logo download for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)imageResponse.StatusCode);
+                    return AssetImageLookup.Failed;
                 }
                 var imageData = await imageResponse.Content.ReadAsByteArrayAsync(cancellationToken);
-                // Check if the image is a valid PNG
-                if (imageData.Length < 8 || imageData[0] != 0x89 || imageData[1] != 0x50 || imageData[2] != 0x4E || imageData[3] != 0x47 ||
-                    imageData[4] != 0x0D || imageData[5] != 0x0A || imageData[6] != 0x1A || imageData[7] != 0x0A)
+                if (imageData.Length < PngSignature.Length || !imageData.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
                 {
-                    return Array.Empty<byte>();
+                    // logo exists but isn't a PNG (we only serve image/png)
+                    return AssetImageLookup.NoIcon;
                 }
-                // Return the image data
-                return imageData;
+                return AssetImageLookup.Found(imageData);
             }
-            catch
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return Array.Empty<byte>();
+                throw;
             }
-        }
-
-        public Task SaveImageAsync(string imageName, byte[] imageData)
-        {
-            throw new NotImplementedException("Saving images to pera is not implemented.");
+            catch (Exception ex)
+            {
+                // includes HttpClient timeouts (TaskCanceledException without our token being cancelled)
+                _logger.LogWarning(ex, "Pera icon lookup for asset {AssetId} failed", assetId);
+                return AssetImageLookup.Failed;
+            }
         }
     }
 }

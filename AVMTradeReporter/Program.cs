@@ -124,7 +124,10 @@ namespace AVMTradeReporter
             });
             builder.Services.AddSingleton<BlockRepository>();
             builder.Services.AddSingleton<IAssetRepository, AssetRepository>();
-            builder.Services.AddSingleton<MainnetImageProcessor>();
+            builder.Services.AddSingleton(sp => new MainnetImageProcessor(
+                sp.GetRequiredService<IAssetRepository>(),
+                sp.GetRequiredService<IOptions<AppConfiguration>>(),
+                sp.GetRequiredService<ILogger<MainnetImageProcessor>>()));
             builder.Services.AddSingleton<IndexerRepository>();
             builder.Services.AddSingleton<IPoolRepository, PoolRepository>();
             builder.Services.AddSingleton<PoolRepository>();
@@ -300,74 +303,22 @@ namespace AVMTradeReporter
 
             builder.Services.AddProblemDetails();
 
-            // Two tiers, both fixed 1-minute windows: 60 req/min for unauthenticated (anonymous or
-            // failed ARC-14) traffic partitioned by client IP, 300 req/min for callers holding a
-            // valid ARC-14 token partitioned by their Algorand address so one busy authenticated
-            // caller can't starve another. /health is excluded - it's polled every few seconds by
-            // k8s probes and the external uptime monitor and would otherwise burn through the
-            // anonymous budget by itself.
+            // Bucket selection lives in Middleware/ApiRateLimitPartitioner.cs; budgets come from
+            // AppConfiguration.RateLimit (anonymous / authenticated / asset-image) and
+            // AppConfiguration.CoinGecko.RateLimitPerMinute.
+            var rateLimitRejectionLog = new Middleware.RateLimitRejectionLog();
             builder.Services.AddRateLimiter(options =>
             {
                 options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
 
-                options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
-                {
-                    if (httpContext.Request.Path.StartsWithSegments("/health"))
-                    {
-                        return RateLimitPartition.GetNoLimiter("health");
-                    }
-
-                    // CoinGecko's indexer polls latest-block and events about every 2 s (and walks every asset / pair
-                    // once on its first sync) - that alone exhausts the 60/min anonymous budget, so the GeckoTerminal
-                    // endpoints get their own, larger bucket per client IP, ahead of the authenticated tier (the endpoints are
-                    // public: a caller that happens to send a token must not land in a smaller bucket).
-                    if (httpContext.Request.Path.StartsWithSegments("/api/coingecko"))
-                    {
-                        var coinGeckoIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-                        var coinGeckoLimit = Math.Max(1, appConfig?.CoinGecko?.RateLimitPerMinute ?? 1200);
-                        return RateLimitPartition.GetFixedWindowLimiter($"coingecko:{coinGeckoIp}", _ => new FixedWindowRateLimiterOptions
-                        {
-                            PermitLimit = coinGeckoLimit,
-                            Window = TimeSpan.FromMinutes(1),
-                            QueueLimit = 0,
-                            AutoReplenishment = true,
-                        });
-                    }
-
-                    // AlgorandAuthenticationHandlerV2 only succeeds (IsAuthenticated == true) for a
-                    // validly signed ARC-14 transaction - EmptySuccessOnFailure (which would instead
-                    // return a "successful" ticket with an empty identity on a missing/bad token) is
-                    // not set in appsettings.json and defaults to false, so this is a reliable signal
-                    // here. On success ClaimTypes.Name is the caller's Algorand address (see
-                    // AlgorandAuthenticationHandlerV2.VerifyCommon in the AlgorandAuthenticationDotNet
-                    // package source).
-                    var address = httpContext.User?.Identity?.IsAuthenticated == true
-                        ? httpContext.User.Identity.Name
-                        : null;
-                    if (!string.IsNullOrWhiteSpace(address))
-                    {
-                        return RateLimitPartition.GetFixedWindowLimiter($"auth:{address}", _ => new FixedWindowRateLimiterOptions
-                        {
-                            PermitLimit = 300,
-                            Window = TimeSpan.FromMinutes(1),
-                            QueueLimit = 0,
-                            AutoReplenishment = true,
-                        });
-                    }
-
-                    var clientIp = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
-
-                    return RateLimitPartition.GetFixedWindowLimiter($"anon:{clientIp}", _ => new FixedWindowRateLimiterOptions
-                    {
-                        PermitLimit = 60,
-                        Window = TimeSpan.FromMinutes(1),
-                        QueueLimit = 0,
-                        AutoReplenishment = true,
-                    });
-                });
+                options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(
+                    httpContext => Middleware.ApiRateLimitPartitioner.GetPartition(httpContext, appConfig));
 
                 options.OnRejected = async (context, cancellationToken) =>
                 {
+                    // sampled log line with the resolved client IP (see RateLimitRejectionLog / docs/CLIENT_IP.md)
+                    rateLimitRejectionLog.Record(context.HttpContext,
+                        () => context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AVMTradeReporter.RateLimit"));
                     context.HttpContext.Response.Headers.RetryAfter = "60";
                     context.HttpContext.Response.ContentType = "application/json";
                     await context.HttpContext.Response.WriteAsync(
