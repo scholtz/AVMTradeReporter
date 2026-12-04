@@ -3,8 +3,10 @@
     /// <summary>
     /// Fixed 1-minute-window budgets of the global rate limiter. Anonymous buckets are partitioned by client IP, so
     /// they only work per visitor when the real client address reaches the app (Hetzner LB proxy protocol +
-    /// ingress-nginx <c>use-proxy-protocol</c>, see docs/CLIENT_IP.md). If every request appeared to come from the
-    /// load balancer's address, every visitor would share a single bucket - verify with /api/diagnostics/client-ip.
+    /// ingress-nginx <c>use-proxy-protocol</c>, see docs/CLIENT_IP.md). As of 2026-12-04 that is NOT the case: the API
+    /// sees every visitor as the load balancer's address (verified with /api/diagnostics/client-ip, #47), so each
+    /// "per-IP" bucket is effectively site-wide. The anonymous and image defaults are sized for that (interim) - lower
+    /// them again once the client IP is preserved.
     /// </summary>
     public class RateLimitConfiguration
     {
@@ -12,7 +14,7 @@
         /// Requests per minute and client IP for unauthenticated traffic (no or invalid ARC-14 token) that has no
         /// dedicated bucket below.
         /// </summary>
-        public int AnonymousPerMinute { get; set; } = 60;
+        public int AnonymousPerMinute { get; set; } = 600;
 
         /// <summary>
         /// Requests per minute and Algorand address for callers holding a valid ARC-14 token.
@@ -26,7 +28,7 @@
         /// endpoint serves cache hits from disk; cache misses are bounded separately by
         /// <see cref="AssetImageResolvesPerMinute"/>.
         /// </summary>
-        public int AssetImagePerMinute { get; set; } = 3000;
+        public int AssetImagePerMinute { get; set; } = 20000;
 
         /// <summary>
         /// Process-wide budget of upstream icon resolutions per minute for ids that have no cache file yet

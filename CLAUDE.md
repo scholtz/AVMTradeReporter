@@ -474,10 +474,12 @@ Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
 The same incident showed the image endpoint inside the 60/min anonymous rate-limit bucket (one
 page embeds dozens of icons, so ~50 icon requests already got 429). It now has its own bucket
 (`AppConfiguration:RateLimit:AssetImagePerMinute`; partition logic in
-`Middleware/ApiRateLimitPartitioner.cs`). Whether the Hetzner LB passes the real client IP is
-**unverified**: an early "different IP also got 429" test reused the same egress IP and proved
-nothing. Check `/api/diagnostics/client-ip` from two networks (docs/CLIENT_IP.md) before
-changing budgets or claiming buckets are shared.
+`Middleware/ApiRateLimitPartitioner.cs`). The Hetzner LB path does **not** preserve the client
+IP (verified 2026-12-04 via `/api/diagnostics/client-ip`: every caller resolves to the LB/node
+address `188.34.137.167`), so every per-IP bucket is site-wide. Anonymous (600) and image (20000)
+defaults are interim values sized for that. Once proxy protocol (docs/CLIENT_IP.md) is in place,
+re-verify and lower them. Note: an earlier test via the web-fetch tool proved nothing - it egresses
+from the same IP as the local machine.
 
 ## Kubernetes rollout config (all `k8s/*/deployment-api*.yaml`)
 

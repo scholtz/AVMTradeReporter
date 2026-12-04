@@ -15,14 +15,17 @@ browser ──TCP──▶ Hetzner Load Balancer ──TCP──▶ ingress-ngin
 - In TCP mode the Hetzner LB **does not preserve the source address**. Without proxy protocol, ingress-nginx's
   `$remote_addr` would be the LB's address, so every visitor would reach the API as the same IP and share **one**
   bucket.
-- **Status: unverified.** The repos don't contain the LB / ingress-nginx config. An attempted cross-IP test during
-  AVMTradeReporter#47 (2026-12-04) turned out to use the same egress IP twice, so it proved nothing. Check with
-  `/api/diagnostics/client-ip` (below) before relying on either assumption.
+- **Status: verified, client IP lost (2026-12-04, #47).** `/api/diagnostics/client-ip` on stage returned
+  `188.34.137.167` (the address `de-4.biatec.io` resolves to) for a caller whose public IP was `89.233.144.62`.
+  Every per-IP bucket is therefore site-wide. Interim: the anonymous (600/min) and image (20000/min) defaults are
+  sized for one shared bucket. Lower them again once the fix below is in place and verified.
+- Besides proxy protocol, `externalTrafficPolicy: Cluster` on the ingress controller Service also SNATs the client
+  address to a node IP. If the LB targets nodes directly, `externalTrafficPolicy: Local` is the alternative fix.
 
 If the check shows the LB address, raising `ForwardLimit` or trusting `X-Forwarded-For` from the client does not fix it: the address is already lost
 at the LB. It would also let any client pick its own rate limit bucket by sending a fake header.
 
-## Fix (only if the check shows a shared address): enable proxy protocol on both sides together
+## Fix: enable proxy protocol on both sides together
 
 Enabling it on only one side breaks every request: nginx either rejects the plain connection or treats the proxy
 header as garbage. Apply both changes in one step.
