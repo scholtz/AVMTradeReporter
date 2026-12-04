@@ -92,11 +92,17 @@ namespace AVMTradeReporter.Controllers
                 var cancellationToken = HttpContext.RequestAborted;
 
                 var data = await _imageProcessor.LoadImageAsync(assetId, cancellationToken);
-                if (data.Length > 100)
+                if (MainnetImageProcessor.IsUsableImage(data))
                 {
                     // add cache headers to cache for 1 week
-                    Response.Headers["Cache-Control"] = "public,max-age=604800"; // 1
+                    Response.Headers["Cache-Control"] = "public,max-age=604800";
                     Response.Headers["Expires"] = DateTime.UtcNow.AddDays(7).ToString("R");
+                }
+                else
+                {
+                    // Placeholder = "no icon right now", retried server-side after a short interval; don't let
+                    // browsers or intermediate caches pin it for longer than that.
+                    Response.Headers["Cache-Control"] = "public,max-age=300";
                 }
                 return File(data, "image/png");
             }

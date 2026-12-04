@@ -446,6 +446,30 @@ If bulk startup ever needs to be faster again: `BulkInitDegreeOfParallelism`
 is the first knob to turn (raise it, watch ES/Redis load), before reaching
 for a bigger algorithmic change.
 
+## Asset icons: a failed lookup is a short-lived negative entry, never a cached icon
+
+2026-12-04 (#47): ALGO and USDC had no icon on production. `/api/asset/image/{id}` served the
+68-byte 1x1 placeholder from the images PV. A transient failure (client abort, Tinyman/Pera
+429/5xx/timeout) had written the placeholder, and the cache-hit path served *any* cached file,
+placeholder included, for the full 7-day refresh interval.
+
+Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
+- Only a file passing `IsUsableImage` is an icon (trusted 7 days). The placeholder or a truncated
+  file is a negative entry, retried after `NegativeCacheRetryInterval` (1 h).
+- `IAssetImageSource` implementations must rethrow `OperationCanceledException` when the request
+  token is cancelled. A disconnecting client must never cause a placeholder write.
+- A failed refresh of a stale real icon keeps serving it and backs off (mtime bump), never
+  replacing it with the placeholder.
+- Cache writes are temp-file + rename (`FilesystemImageLoader.SaveImageAsync`), so a concurrent
+  reader never serves a half-written icon with a week-long `Cache-Control`.
+
+The same incident showed the image endpoint inside the shared anonymous rate-limit bucket. It
+now has its own (`AppConfiguration:RateLimit:AssetImagePerMinute`; partition logic in
+`Middleware/ApiRateLimitPartitioner.cs`). Per-IP buckets only work if the Hetzner LB passes the
+client IP via proxy protocol (docs/CLIENT_IP.md; verify with `/api/diagnostics/client-ip`).
+A different egress IP also got 429 once one client had used up its bucket, so before raising
+budgets again, check whether the limiter actually sees per-visitor IPs.
+
 ## Kubernetes rollout config (all `k8s/*/deployment-api*.yaml`)
 
 Every API Deployment (`k8s/main/deployment-api.yaml`,

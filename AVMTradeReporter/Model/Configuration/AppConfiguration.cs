@@ -60,6 +60,11 @@ namespace AVMTradeReporter.Model.Configuration
         public CoinGeckoConfiguration CoinGecko { get; set; } = new CoinGeckoConfiguration();
 
         /// <summary>
+        /// Per-minute request budgets of the global rate limiter (Program.cs <c>AddRateLimiter</c>).
+        /// </summary>
+        public RateLimitConfiguration RateLimit { get; set; } = new RateLimitConfiguration();
+
+        /// <summary>
         /// Pool refresh background service configuration
         /// </summary>
         public PoolRefreshConfiguration PoolRefresh { get; set; } = new PoolRefreshConfiguration();

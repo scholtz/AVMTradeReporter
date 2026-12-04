@@ -38,6 +38,16 @@ Two subdirectories:
    deployment can reuse it via step 2 without ever calling Tinyman/Pera itself.
 4. Fall back to a 1x1 transparent placeholder PNG, cached only under the id-keyed path (never
    written to `by-unitname`, so it doesn't block a future real resolution for that ticker).
+   The placeholder is a **negative-cache entry**, not an icon: it's retried after
+   `MainnetImageProcessor.NegativeCacheRetryInterval` (1 hour), and so is any cached file that
+   fails `IsUsableImage` (truncated/corrupt). A request whose client disconnects mid-lookup
+   never writes anything (cancellation propagates out of the providers).
+
+   2026-12-04 (AVMTradeReporter#47): ALGO (0) and USDC (31566704) showed no icon on production.
+   A transient failure (client abort, provider 429/5xx/timeout) had cached the placeholder, and
+   the old code served any cached file, placeholder included, for the full 7-day
+   `RefreshInterval`. Tests: `MainnetImageProcessorNegativeCacheTests` (network-free, fake
+   `IAssetImageSource` providers + temp cache dir).
 
 ## Why mainnet never reads the shared cache
 
@@ -85,6 +95,6 @@ The refresh is fail-safe in both directions:
 - A fresh result only replaces the cached file if it passes `IsUsableImage` (at least
   `MinUsableImageBytes` = 256 bytes and not the 1x1 placeholder) - a failed HTTP call, a 404, or a
   truncated/corrupt download never overwrites a working cached icon.
-- If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served, and the
-  next attempt happens on the following request past the TTL - not immediately, and not by falling
-  back to the placeholder.
+- If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served (not the
+  placeholder), and its mtime is moved so the next attempt happens after
+  `NegativeCacheRetryInterval` rather than on every request.

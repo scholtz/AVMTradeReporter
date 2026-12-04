@@ -1,0 +1,30 @@
+namespace AVMTradeReporter.Model.Configuration
+{
+    /// <summary>
+    /// Fixed 1-minute-window budgets of the global rate limiter. Anonymous buckets are partitioned by client IP, so
+    /// they only work per visitor when the real client address reaches the app (Hetzner LB proxy protocol +
+    /// ingress-nginx <c>use-proxy-protocol</c>, see docs/CLIENT_IP.md). If every request appears to come from the
+    /// load balancer's address, every visitor shares a single bucket.
+    /// </summary>
+    public class RateLimitConfiguration
+    {
+        /// <summary>
+        /// Requests per minute and client IP for unauthenticated traffic (no or invalid ARC-14 token) that has no
+        /// dedicated bucket below.
+        /// </summary>
+        public int AnonymousPerMinute { get; set; } = 300;
+
+        /// <summary>
+        /// Requests per minute and Algorand address for callers holding a valid ARC-14 token.
+        /// </summary>
+        public int AuthenticatedPerMinute { get; set; } = 300;
+
+        /// <summary>
+        /// Requests per minute and client IP for <c>/api/asset/image/*</c>. It has its own bucket because a single
+        /// page (Assets, Pools, Trades) embeds dozens of icons as plain &lt;img&gt; tags, so a 60/min budget shared
+        /// with the rest of the anonymous API is used up by one page view and the icons come back as 429. The
+        /// endpoint serves files from the on-disk cache, so it's cheap.
+        /// </summary>
+        public int AssetImagePerMinute { get; set; } = 3000;
+    }
+}
