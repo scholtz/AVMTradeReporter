@@ -47,14 +47,20 @@ Two subdirectories:
      transparent PNG), retried after `ConfirmedMissRetryInterval` (1 day), so thousands of
      icon-less ASAs don't become hourly provider traffic.
    - no provider knows the id (**NotFound** everywhere) - nothing is persisted, so walking
-     random ids can't fill the volume. On mainnet the asset repository (which persists algod
-     tombstones) is only consulted after a provider found an icon.
+     random ids can't fill the volume (a stale miss file left by an older version is deleted);
+     an in-memory marker (capped, 1 day) stops it being re-resolved on every request. On mainnet
+     the asset repository (which persists algod tombstones) is only consulted after a provider
+     found an icon.
+   - a provider "found" body that isn't a PNG counts as NoIcon (it will keep sending it).
 
-   Resolution is single-flight per asset id and runs on its own 60 s timeout, not the request's
-   token: a client that disconnects stops waiting, but the lookup completes and its genuine
-   result is cached, so a client abort can never cause a placeholder write. A process-wide
-   budget (`RateLimit:AssetImageResolvesPerMinute`, default 300) bounds upstream work; over budget
-   the request gets the cached icon or a placeholder and nothing is persisted.
+   Resolution is single-flight per asset id and runs on its own 90 s timeout (longer than the
+   providers' 3 x 20 s worst case), not the request's token: a client that disconnects stops
+   waiting, but the lookup completes and its genuine result is cached, so a client abort can
+   never cause a placeholder write. A resolution timeout counts as a transient miss. Two
+   process-wide budgets bound upstream work: `RateLimit:AssetImageResolvesPerMinute` for ids
+   without a cache file and `RateLimit:AssetImageRefreshesPerMinute` for ids with one (default
+   300 each), so never-seen random ids can't starve the refresh of real assets. Over budget the
+   request gets the cached icon or a placeholder and nothing is persisted.
 
    2026-12-04 (AVMTradeReporter#47): ALGO (0) and USDC (31566704) showed no icon on production.
    A transient failure (client abort, provider 429/5xx/timeout) had cached the placeholder, and
@@ -109,7 +115,9 @@ The refresh is fail-safe in both directions:
   that isn't the 1x1 placeholder; no size floor, since flat logos can be ~150-byte PNGs) - a failed
   HTTP call, a 404, or an error/garbage body never overwrites a working cached icon.
 - Stale-while-revalidate: a stale real icon is served immediately while the refresh runs in the
-  background (single-flight per asset id, so a slow asset never blocks another).
+  background (single-flight per asset id, so a slow asset never blocks another). The stale
+  response gets `Cache-Control: max-age=300` instead of a week, so browsers/CDNs pick up the
+  refreshed icon soon.
 - Before writing a placeholder or back-dating an mtime, the processor checks whether another pod on
   the shared volume wrote the file meanwhile.
 - If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served (not the

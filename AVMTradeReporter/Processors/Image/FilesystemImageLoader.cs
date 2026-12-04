@@ -106,6 +106,19 @@
             }
         }
 
+        /// <summary>Best-effort delete.</summary>
+        public void Delete(string imageName)
+        {
+            try
+            {
+                File.Delete(Path.Combine(_imageDirectory, imageName));
+            }
+            catch
+            {
+                // best-effort
+            }
+        }
+
         public DateTime? GetLastWriteTimeUtc(string imageName)
         {
             try

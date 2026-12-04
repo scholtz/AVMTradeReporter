@@ -91,8 +91,8 @@ namespace AVMTradeReporter.Controllers
             {
                 var cancellationToken = HttpContext.RequestAborted;
 
-                var data = await _imageProcessor.LoadImageAsync(assetId, cancellationToken);
-                if (MainnetImageProcessor.IsUsableImage(data))
+                var image = await _imageProcessor.GetImageAsync(assetId, cancellationToken);
+                if (image.IsIcon && !image.IsStale)
                 {
                     // add cache headers to cache for 1 week
                     Response.Headers["Cache-Control"] = "public,max-age=604800";
@@ -100,11 +100,11 @@ namespace AVMTradeReporter.Controllers
                 }
                 else
                 {
-                    // Placeholder = "no icon right now", retried server-side after a short interval; don't let
-                    // browsers or intermediate caches pin it for longer than that.
+                    // A placeholder ("no icon right now", retried server-side) or a stale icon being refreshed in the
+                    // background: don't let browsers or intermediate caches pin it for a week.
                     Response.Headers["Cache-Control"] = "public,max-age=300";
                 }
-                return File(data, "image/png");
+                return File(image.Data, "image/png");
             }
             catch (HttpRequestException ex)
             {

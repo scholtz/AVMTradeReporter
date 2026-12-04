@@ -201,6 +201,92 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task UnknownId_IsNotReResolvedOnEveryRequest()
+        {
+            var source = new FakeSource(AssetImageLookup.NotFound);
+            var processor = Processor(source);
+
+            await processor.LoadImageAsync(900, CancellationToken.None);
+            await processor.LoadImageAsync(900, CancellationToken.None);
+            await processor.LoadImageAsync(900, CancellationToken.None);
+
+            Assert.That(source.Calls, Is.EqualTo(1), "an id no provider knows is remembered in memory, not re-resolved");
+        }
+
+        [Test]
+        public async Task StaleMissFileOfAnUnknownId_IsDeleted_AndNotReResolvedEveryRequest()
+        {
+            // older versions wrote a placeholder for every id ever requested
+            SeedCache(901, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(3));
+            var source = new FakeSource(AssetImageLookup.NotFound);
+            var processor = Processor(source);
+
+            await processor.LoadImageAsync(901, CancellationToken.None);
+            await processor.LoadImageAsync(901, CancellationToken.None);
+
+            Assert.That(File.Exists(CacheFile(901)), Is.False);
+            Assert.That(source.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
+        public async Task NewIdBudgetExhausted_DoesNotStarveRefreshOfCachedIds()
+        {
+            // random never-seen ids use up their budget; the ALGO placeholder heal must still happen
+            var config = new AppConfiguration { RateLimit = new RateLimitConfiguration { AssetImageResolvesPerMinute = 1, AssetImageRefreshesPerMinute = 1 } };
+            var icon = RealIcon(20);
+            var source = new FakeSource((id, _) => id == 0 ? AssetImageLookup.Found(icon) : AssetImageLookup.NotFound);
+            var processor = Processor(new MockAssetRepository(), config, source);
+            SeedCache(0, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(2));
+
+            await processor.LoadImageAsync(902, CancellationToken.None);
+            await processor.LoadImageAsync(903, CancellationToken.None); // over the new-id budget
+            var algo = await processor.LoadImageAsync(0, CancellationToken.None);
+
+            Assert.That(algo, Is.EqualTo(icon));
+        }
+
+        [Test]
+        public async Task FoundButNotPng_IsAConfirmedMiss()
+        {
+            var processor = Processor(new FakeSource(AssetImageLookup.Found(new byte[] { 0x47, 0x49, 0x46, 0x38, 0x39, 0x61 })));
+
+            await processor.LoadImageAsync(904, CancellationToken.None);
+
+            Assert.That(File.ReadAllBytes(CacheFile(904)), Is.EqualTo(MainnetImageProcessor.MissingIconPlaceholder),
+                "a provider that keeps sending a non-PNG body must not be re-queried every hour");
+        }
+
+        [Test]
+        public async Task StaleIcon_IsFlaggedStale_SoTheHttpLayerDoesNotCacheItForAWeek()
+        {
+            var oldIcon = RealIcon(21);
+            SeedCache(905, oldIcon, TimeSpan.FromDays(8));
+            var processor = Processor(new FakeSource(AssetImageLookup.Found(RealIcon(22))));
+
+            var stale = await processor.GetImageAsync(905, CancellationToken.None);
+            await processor.WhenResolvedAsync(905);
+            var fresh = await processor.GetImageAsync(905, CancellationToken.None);
+
+            Assert.That(stale.IsIcon && stale.IsStale, Is.True);
+            Assert.That(fresh.IsIcon && !fresh.IsStale, Is.True);
+        }
+
+        [Test]
+        public async Task UnitNameSharingFailure_StillReturnsTheFoundIcon()
+        {
+            var icon = RealIcon(23);
+            var repository = new Mock<IAssetRepository>();
+            repository.Setup(r => r.GetAssetAsync(It.IsAny<ulong>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new InvalidOperationException("elasticsearch down"));
+
+            var image = await Processor(repository.Object, new AppConfiguration(), new FakeSource(AssetImageLookup.Found(icon)))
+                .LoadImageAsync(906, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(icon));
+            Assert.That(File.ReadAllBytes(CacheFile(906)), Is.EqualTo(icon));
+        }
+
+        [Test]
         public async Task FirstProviderFails_SecondProviderIconIsUsed()
         {
             var icon = RealIcon(8);

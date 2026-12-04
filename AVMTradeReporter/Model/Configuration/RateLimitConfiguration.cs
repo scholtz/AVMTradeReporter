@@ -29,12 +29,19 @@ namespace AVMTradeReporter.Model.Configuration
         public int AssetImagePerMinute { get; set; } = 3000;
 
         /// <summary>
-        /// Process-wide budget of icon cache misses/expiries resolved upstream per minute (Tinyman/Pera requests,
-        /// asset lookups, cache writes). Over budget, requests get the cached icon or a placeholder and nothing is
-        /// persisted, so a client walking random asset ids can't turn the generous per-IP image budget into provider
-        /// traffic (getting our egress IP throttled) or volume growth. A cold cache fills at up to this many icons a
-        /// minute.
+        /// Process-wide budget of upstream icon resolutions per minute for ids that have no cache file yet
+        /// (Tinyman/Pera requests, asset lookups, cache writes). Over budget, requests get a placeholder and nothing
+        /// is persisted, so a client walking random asset ids can't turn the generous per-IP image budget into
+        /// provider traffic (getting our egress IP throttled) or volume growth. A cold cache fills at up to this many
+        /// icons a minute.
         /// </summary>
         public int AssetImageResolvesPerMinute { get; set; } = 300;
+
+        /// <summary>
+        /// Separate process-wide budget for re-resolving ids that already have a cache file (stale icons, expired
+        /// misses). Kept apart from <see cref="AssetImageResolvesPerMinute"/> so never-seen (e.g. random) ids can't
+        /// starve the refresh of real assets - random unknown ids never get a cache file.
+        /// </summary>
+        public int AssetImageRefreshesPerMinute { get; set; } = 300;
     }
 }

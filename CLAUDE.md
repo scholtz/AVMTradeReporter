@@ -457,7 +457,8 @@ Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
 - Only a file passing `IsUsableImage` (a PNG, by signature, that isn't a placeholder; no size
   floor) is an icon (trusted 7 days, then stale-while-revalidate).
 - A miss is cached by the providers' typed outcome: Failed → `Placeholder` (1 h), NoIcon →
-  `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids).
+  `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids) plus an
+  in-memory 1-day marker. Separate resolve budgets for new ids vs ids with a cache file.
 - Resolution is single-flight per asset id on its own timeout, never on the request token: a
   disconnecting client stops waiting but can't cause a placeholder write. Any exception persists
   nothing. A process-wide `AssetImageResolvesPerMinute` budget bounds upstream work.

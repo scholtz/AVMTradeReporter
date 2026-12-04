@@ -18,9 +18,15 @@ namespace AVMTradeReporter.Processors.Image
     /// <see cref="NegativeCacheRetryInterval"/>.</item>
     /// <item><see cref="MissingIconPlaceholder"/> - confirmed miss (the asset exists, no provider has an icon),
     /// retried after <see cref="ConfirmedMissRetryInterval"/>.</item>
-    /// <item>an id no provider knows (or an unknown asset on non-mainnet) - nothing is persisted.</item>
+    /// <item>an id no provider knows (or an unknown asset on non-mainnet) - nothing is persisted; an in-memory
+    /// marker suppresses re-resolving it for <see cref="UnknownIdRetryInterval"/>.</item>
     /// </list>
     /// </summary>
+    /// <param name="Data">Icon bytes or <see cref="MainnetImageProcessor.Placeholder"/>.</param>
+    /// <param name="IsIcon">True for a real icon, false for a placeholder.</param>
+    /// <param name="IsStale">A cached icon past its refresh interval, served while a background refresh runs.</param>
+    public readonly record struct AssetImageResult(byte[] Data, bool IsIcon, bool IsStale);
+
     public class MainnetImageProcessor
     {
         /// <summary>
@@ -59,9 +65,19 @@ namespace AVMTradeReporter.Processors.Image
         public static readonly TimeSpan ConfirmedMissRetryInterval = TimeSpan.FromDays(1);
 
         /// <summary>
-        /// Upper bound of one background resolution (all providers), so a hung upstream can't pin an in-flight entry.
+        /// How long an id no provider knows isn't re-resolved (in-memory only, nothing on disk).
         /// </summary>
-        private static readonly TimeSpan ResolveTimeout = TimeSpan.FromSeconds(60);
+        public static readonly TimeSpan UnknownIdRetryInterval = TimeSpan.FromDays(1);
+
+        /// <summary>Cap of the in-memory unknown-id markers; the set is simply reset when it's reached.</summary>
+        private const int MaxUnknownIdMarkers = 100_000;
+
+        /// <summary>
+        /// Upper bound of one background resolution, so a hung upstream can't pin an in-flight entry. Longer than the
+        /// worst case of the providers' own timeouts (Tinyman + Pera metadata + Pera logo, 20 s each), so a slow but
+        /// answering upstream still completes; when it does fire, the miss is cached as transient (1 h).
+        /// </summary>
+        private static readonly TimeSpan ResolveTimeout = TimeSpan.FromSeconds(90);
 
         /// <summary>Smallest structurally valid PNG (signature + IHDR + IDAT + IEND chunks).</summary>
         private const int MinPngBytes = 67;
@@ -95,15 +111,21 @@ namespace AVMTradeReporter.Processors.Image
         private readonly ConcurrentDictionary<ulong, Lazy<Task<byte[]>>> _inFlight = new();
 
         /// <summary>
-        /// Process-wide budget of upstream resolutions per minute (cache misses / expiries). Bounds what a client
-        /// walking random ids can make us do - provider requests, asset lookups, files on the volume - regardless of
-        /// how the per-IP rate limit buckets look behind the load balancer. Over budget, the request gets the
-        /// cached icon or a placeholder and nothing is persisted.
+        /// Process-wide budgets of upstream resolutions per minute. They bound what a client walking random ids can
+        /// make us do - provider requests, asset lookups, files on the volume - regardless of how the per-IP rate
+        /// limit buckets look behind the load balancer. Over budget, the request gets the cached icon or a placeholder
+        /// and nothing is persisted. Two separate budgets: refreshing ids that already have a cache file (real icons,
+        /// expired misses - e.g. the ALGO/USDC placeholders of #47) can't be starved by never-seen ids, because random
+        /// unknown ids never get a cache file.
         /// </summary>
-        private readonly RateLimiter _resolveBudget;
+        private readonly RateLimiter _newIdResolveBudget;
+        private readonly RateLimiter _cachedIdRefreshBudget;
+
+        private readonly ConcurrentDictionary<ulong, DateTime> _unknownUntil = new();
 
         /// <param name="assetRepository">Asset lookup, used for the unit-name (ticker) cache.</param>
-        /// <param name="config">App configuration: network, <see cref="RateLimitConfiguration.AssetImageResolvesPerMinute"/>.</param>
+        /// <param name="config">App configuration: network, <see cref="RateLimitConfiguration.AssetImageResolvesPerMinute"/>,
+        /// <see cref="RateLimitConfiguration.AssetImageRefreshesPerMinute"/>.</param>
         /// <param name="logger">Optional logger for provider failures.</param>
         /// <param name="mainnetSources">Icon providers tried in order on Algorand mainnet. Defaults to Tinyman's ASA
         /// list, then Pera's asset API; tests inject fakes.</param>
@@ -128,15 +150,21 @@ namespace AVMTradeReporter.Processors.Image
             };
             _imagesRoot = imagesRoot ?? Path.Combine(AppContext.BaseDirectory, "images");
             _timeProvider = timeProvider ?? TimeProvider.System;
-            _resolveBudget = new FixedWindowRateLimiter(new FixedWindowRateLimiterOptions
-            {
-                PermitLimit = Math.Max(1, (_config.RateLimit ?? new RateLimitConfiguration()).AssetImageResolvesPerMinute),
-                Window = TimeSpan.FromMinutes(1),
-                QueueLimit = 0,
-                AutoReplenishment = true,
-            });
+            var limits = _config.RateLimit ?? new RateLimitConfiguration();
+            _newIdResolveBudget = PerMinute(limits.AssetImageResolvesPerMinute);
+            _cachedIdRefreshBudget = PerMinute(limits.AssetImageRefreshesPerMinute);
+            // orphans of a pod killed between temp write and rename (runs when the singleton is first resolved)
             ByIdLoader.SweepTempFiles(TimeSpan.FromHours(1));
+            ByUnitNameLoader.SweepTempFiles(TimeSpan.FromHours(1));
         }
+
+        private static RateLimiter PerMinute(int permits) => new FixedWindowRateLimiter(new FixedWindowRateLimiterOptions
+        {
+            PermitLimit = Math.Max(1, permits),
+            Window = TimeSpan.FromMinutes(1),
+            QueueLimit = 0,
+            AutoReplenishment = true,
+        });
 
         private bool IsMainnet => _config.GossipDiscovery.Network == GossipNetwork.AlgorandMainNet;
 
@@ -153,6 +181,22 @@ namespace AVMTradeReporter.Processors.Image
         };
 
         private FilesystemImageLoader ByIdLoader => new(Path.Combine(_imagesRoot, NetworkFolder));
+
+        private FilesystemImageLoader ByUnitNameLoader => new(Path.Combine(_imagesRoot, "by-unitname"));
+
+        private DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
+
+        private bool IsMarkedUnknown(ulong assetId) =>
+            _unknownUntil.TryGetValue(assetId, out var until) && until > UtcNow;
+
+        private void MarkUnknown(ulong assetId)
+        {
+            if (_unknownUntil.Count >= MaxUnknownIdMarkers)
+            {
+                _unknownUntil.Clear();
+            }
+            _unknownUntil[assetId] = UtcNow + UnknownIdRetryInterval;
+        }
 
         private enum CachedKind { None, Icon, TransientMiss, ConfirmedMiss }
 
@@ -180,16 +224,30 @@ namespace AVMTradeReporter.Processors.Image
                 _ => NegativeCacheRetryInterval,
             };
             var lastWriteUtc = byIdLoader.GetLastWriteTimeUtc(fsPath);
-            var age = lastWriteUtc.HasValue ? _timeProvider.GetUtcNow().UtcDateTime - lastWriteUtc.Value : TimeSpan.Zero;
+            var age = lastWriteUtc.HasValue ? UtcNow - lastWriteUtc.Value : TimeSpan.Zero;
             return new CacheEntry(data, kind, lastWriteUtc, age <= ttl);
         }
 
-        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+        /// <summary>
+        /// The image bytes for <paramref name="assetId"/> (an icon or <see cref="Placeholder"/>).
+        /// </summary>
+        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken) =>
+            (await GetImageAsync(assetId, cancellationToken)).Data;
+
+        /// <summary>
+        /// The image plus what the HTTP layer needs for caching headers: a stale icon (served while its refresh
+        /// runs) or a placeholder must not be pinned in browsers / CDNs for a week.
+        /// </summary>
+        public async Task<AssetImageResult> GetImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             var cached = await ReadCacheAsync(ByIdLoader, $"{assetId}.png", cancellationToken);
             if (cached.IsFresh)
             {
-                return cached.Response;
+                return new AssetImageResult(cached.Response, cached.IsIcon, IsStale: false);
+            }
+            if (cached.Kind == CachedKind.None && IsMarkedUnknown(assetId))
+            {
+                return new AssetImageResult(Placeholder, IsIcon: false, IsStale: false);
             }
 
             var resolution = GetOrStartResolution(assetId);
@@ -197,12 +255,13 @@ namespace AVMTradeReporter.Processors.Image
             {
                 // Stale-while-revalidate: serve the old-but-working icon now; the refresh replaces it on disk if it
                 // finds a usable one.
-                return cached.Data;
+                return new AssetImageResult(cached.Data, IsIcon: true, IsStale: true);
             }
             // The resolution runs on its own token: a client that disconnects stops waiting (and gets the
             // OperationCanceledException), but the lookup completes and its genuine result is cached for the next
             // request. A client abort can therefore never cause a placeholder write.
-            return await resolution.WaitAsync(cancellationToken);
+            var data = await resolution.WaitAsync(cancellationToken);
+            return new AssetImageResult(data, IsUsableImage(data), IsStale: false);
         }
 
         /// <summary>
@@ -245,13 +304,29 @@ namespace AVMTradeReporter.Processors.Image
                 {
                     return cached.Response;
                 }
-                using var permit = _resolveBudget.AttemptAcquire();
+                var budget = cached.Kind == CachedKind.None ? _newIdResolveBudget : _cachedIdRefreshBudget;
+                using var permit = budget.AttemptAcquire();
                 if (!permit.IsAcquired)
                 {
                     _logger.LogDebug("Icon resolution budget exhausted; not resolving asset {AssetId} now", assetId);
                     return cached.Response;
                 }
                 return await ResolveAsync(assetId, byIdLoader, fsPath, cached, timeout.Token);
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+            {
+                // Upstream too slow even for the generous resolution timeout: a transient miss (1 h), so the next
+                // requests don't each wait out another full timeout.
+                _logger.LogWarning("Icon resolution for asset {AssetId} timed out after {Timeout}", assetId, ResolveTimeout);
+                try
+                {
+                    return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, MissKind.Transient, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Recording the timed-out icon resolution for asset {AssetId} failed", assetId);
+                    return cached.Response;
+                }
             }
             catch (Exception ex)
             {
@@ -277,7 +352,7 @@ namespace AVMTradeReporter.Processors.Image
             // ticker), and reading it back here would silently paint one real project's icon onto
             // an unrelated real project's asset. Mainnet identity must stay strictly asset-id-keyed
             // - see docs/ICON_SHARING.md.
-            var byUnitNameLoader = new FilesystemImageLoader(Path.Combine(_imagesRoot, "by-unitname"));
+            var byUnitNameLoader = ByUnitNameLoader;
             MissKind miss;
 
             if (IsMainnet)
@@ -291,12 +366,12 @@ namespace AVMTradeReporter.Processors.Image
                     if (lookup.Status == AssetImageLookupStatus.Found && IsUsableImage(lookup.Image))
                     {
                         await byIdLoader.SaveImageAsync(fsPath, lookup.Image);
-                        var asset = await _assetRepository.GetAssetAsync(assetId, cancellationToken);
-                        await SaveSharedUnitNameIfAbsentAsync(byUnitNameLoader, NormalizeUnitName(asset?.Params?.UnitName), lookup.Image, cancellationToken);
+                        await ShareByUnitNameAsync(assetId, byUnitNameLoader, lookup.Image, cancellationToken);
                         return lookup.Image;
                     }
-                    // a "found" body that isn't a usable PNG is treated like a failed lookup
-                    statuses.Add(lookup.Status == AssetImageLookupStatus.Found ? AssetImageLookupStatus.Failed : lookup.Status);
+                    // a "found" body that isn't a usable PNG: the provider has no icon we can serve (it will keep
+                    // answering the same), so it's a confirmed miss, not a transient one
+                    statuses.Add(lookup.Status == AssetImageLookupStatus.Found ? AssetImageLookupStatus.NoIcon : lookup.Status);
                 }
                 miss = statuses.Contains(AssetImageLookupStatus.Failed) ? MissKind.Transient
                     : statuses.Contains(AssetImageLookupStatus.NoIcon) ? MissKind.Confirmed
@@ -321,8 +396,16 @@ namespace AVMTradeReporter.Processors.Image
                 miss = asset == null ? MissKind.Unknown : MissKind.Transient;
             }
 
+            return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, miss, cancellationToken);
+        }
+
+        /// <summary>
+        /// Records a resolution that found no icon, according to the kind of miss.
+        /// </summary>
+        private async Task<byte[]> RecordMissAsync(ulong assetId, FilesystemImageLoader byIdLoader, string fsPath, CacheEntry cached, MissKind miss, CancellationToken cancellationToken)
+        {
             // The single-flight only covers this process; another API pod sharing the images volume may have
-            // written the file meanwhile. Never overwrite or back-date what it wrote.
+            // written the file meanwhile. Never overwrite, back-date or delete what it wrote.
             if (byIdLoader.GetLastWriteTimeUtc(fsPath) != cached.LastWriteUtc)
             {
                 var current = await ReadCacheAsync(byIdLoader, fsPath, cancellationToken);
@@ -334,7 +417,7 @@ namespace AVMTradeReporter.Processors.Image
                 // Refresh found nothing usable. Never let a failed refresh destroy a working icon - keep it, and
                 // push its mtime so the next attempt happens after the retry interval instead of on every request.
                 var retryIn = miss == MissKind.Transient ? NegativeCacheRetryInterval : ConfirmedMissRetryInterval;
-                byIdLoader.SetLastWriteTimeUtc(fsPath, _timeProvider.GetUtcNow().UtcDateTime - RefreshInterval + retryIn);
+                byIdLoader.SetLastWriteTimeUtc(fsPath, UtcNow - RefreshInterval + retryIn);
                 return cached.Data;
             }
 
@@ -342,7 +425,13 @@ namespace AVMTradeReporter.Processors.Image
             {
                 case MissKind.Unknown:
                     // No provider (or, off mainnet, the asset repository) knows this id: persist nothing, so walking
-                    // random ids can't fill the volume.
+                    // random ids can't fill the volume, and drop a stale miss file (e.g. one written by an older
+                    // version) so it isn't re-resolved on every request. The in-memory marker provides the back-off.
+                    if (cached.Kind != CachedKind.None)
+                    {
+                        byIdLoader.Delete(fsPath);
+                    }
+                    MarkUnknown(assetId);
                     return Placeholder;
                 case MissKind.Confirmed:
                     await byIdLoader.SaveImageAsync(fsPath, MissingIconPlaceholder);
@@ -354,6 +443,23 @@ namespace AVMTradeReporter.Processors.Image
                     }
                     await byIdLoader.SaveImageAsync(fsPath, Placeholder);
                     return Placeholder;
+            }
+        }
+
+        /// <summary>
+        /// Best-effort: offers a freshly resolved mainnet icon to the by-unitname cache. A failure here (asset lookup
+        /// against ES/Redis/algod, file error) must not cost the request the icon it already has.
+        /// </summary>
+        private async Task ShareByUnitNameAsync(ulong assetId, FilesystemImageLoader byUnitNameLoader, byte[] image, CancellationToken cancellationToken)
+        {
+            try
+            {
+                var asset = await _assetRepository.GetAssetAsync(assetId, cancellationToken);
+                await SaveSharedUnitNameIfAbsentAsync(byUnitNameLoader, NormalizeUnitName(asset?.Params?.UnitName), image, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Sharing the icon of asset {AssetId} by unit name failed", assetId);
             }
         }
 
