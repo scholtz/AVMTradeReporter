@@ -291,19 +291,6 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
-        public async Task TruncatedCachedPng_IsAMiss_NotAWeekLongIcon()
-        {
-            var truncated = RealIcon(41).AsSpan(0, 1000).ToArray(); // PNG signature, cut off before IEND
-            Assert.That(MainnetImageProcessor.IsUsableImage(truncated), Is.False);
-            SeedCache(912, truncated, TimeSpan.FromHours(2));
-            var icon = RealIcon(42);
-
-            var image = await Processor(new FakeSource(AssetImageLookup.Found(icon))).LoadImageAsync(912, CancellationToken.None);
-
-            Assert.That(image, Is.EqualTo(icon));
-        }
-
-        [Test]
         public async Task FoundIconThatCannotBeCached_IsNotReDownloadedOnEveryView()
         {
             // the cache target is a directory, so every save fails (stands in for a full/read-only volume)

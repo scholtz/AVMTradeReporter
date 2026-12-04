@@ -58,8 +58,7 @@ Two subdirectories:
    - Tinyman answers an id it doesn't list with `200 text/html` (its SPA page), not 404; the
      loader maps that to NotFound. Pera's 404 is the existence verdict.
 
-   `IsUsableImage` = not a placeholder, and either a complete PNG (signature + trailing IEND
-   chunk, no size floor; a truncated/partial PNG is a miss) or a non-PNG body of at least 256
+   `IsUsableImage` = not a placeholder, and a PNG by signature (no size floor) or at least 256
    bytes (the old acceptance rule: earlier Tinyman downloads were only content-type checked, so
    the cache holds JPEG/WebP bodies that browsers display fine).
 

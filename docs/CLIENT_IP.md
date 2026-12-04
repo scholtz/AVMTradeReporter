@@ -13,14 +13,16 @@ browser ──TCP──▶ Hetzner Load Balancer ──TCP──▶ ingress-ngin
 - The API runs `UseForwardedHeaders` with `ForwardLimit = 1` and cleared `KnownProxies`/`KnownIPNetworks`. It takes
   the **right-most** `X-Forwarded-For` entry, which ingress-nginx sets to its own `$remote_addr`.
 - In TCP mode the Hetzner LB **does not preserve the source address**. Without proxy protocol, ingress-nginx's
-  `$remote_addr` is the LB's address, so every visitor reaches the API as the same IP and shares **one** bucket.
-- On 2026-12-04 (AVMTradeReporter#47) this was observed on production. Once one client had used up its anonymous
-  bucket, a request from an unrelated egress IP also got `429` in the same window.
+  `$remote_addr` would be the LB's address, so every visitor would reach the API as the same IP and share **one**
+  bucket.
+- **Status: unverified.** The repos don't contain the LB / ingress-nginx config. An attempted cross-IP test during
+  AVMTradeReporter#47 (2026-12-04) turned out to use the same egress IP twice, so it proved nothing. Check with
+  `/api/diagnostics/client-ip` (below) before relying on either assumption.
 
-Raising `ForwardLimit` or trusting `X-Forwarded-For` from the client does not fix this: the address is already lost
+If the check shows the LB address, raising `ForwardLimit` or trusting `X-Forwarded-For` from the client does not fix it: the address is already lost
 at the LB. It would also let any client pick its own rate limit bucket by sending a fake header.
 
-## Fix: enable proxy protocol on both sides together
+## Fix (only if the check shows a shared address): enable proxy protocol on both sides together
 
 Enabling it on only one side breaks every request: nginx either rejects the plain connection or treats the proxy
 header as garbage. Apply both changes in one step.

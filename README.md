@@ -118,8 +118,8 @@ security scheme — recommended client libraries are `arc14`/`arc76`/`algosdk`
 (JS/TS) or the `Algorand4` .NET SDK.
 
 **Rate limits** (fixed 1-minute windows, configurable under
-`AppConfiguration:RateLimit`): 300 requests/minute for unauthenticated callers
-(partitioned by client IP), 600 requests/minute for callers presenting a valid
+`AppConfiguration:RateLimit`): 60 requests/minute for unauthenticated callers
+(partitioned by client IP), 300 requests/minute for callers presenting a valid
 ARC-14 token (partitioned by their verified Algorand address), and own per-IP
 buckets for `/api/asset/image/*` (3000/min: pages embed dozens of icons) and
 `/api/coingecko/*` (`CoinGecko:RateLimitPerMinute`). Exceeding the limit

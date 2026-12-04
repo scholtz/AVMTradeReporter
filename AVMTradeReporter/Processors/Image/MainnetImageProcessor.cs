@@ -124,13 +124,10 @@ namespace AVMTradeReporter.Processors.Image
             {
                 return false;
             }
-            if (data.Length >= PngSignature.Length && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
-            {
-                // A PNG must be complete: ends with the IEND chunk (type + 4-byte CRC). Rejects a truncated download
-                // or a partial write left by a killed pod (older versions didn't write atomically).
-                return data.Length >= MinPngBytes && data.AsSpan(data.Length - 8, 4).SequenceEqual("IEND"u8);
-            }
-            return data.Length >= MinLegacyIconBytes;
+            // A superset of the old acceptance rule (>= 256 bytes), so nothing an older version served as an icon is
+            // reclassified as a miss and replaced by a placeholder; plus small PNGs the old rule wrongly rejected.
+            return (data.Length >= MinPngBytes && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+                || data.Length >= MinLegacyIconBytes;
         }
 
         private static bool IsPlaceholder(byte[] data) =>

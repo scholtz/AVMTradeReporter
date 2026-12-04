@@ -3,8 +3,8 @@
     /// <summary>
     /// Fixed 1-minute-window budgets of the global rate limiter. Anonymous buckets are partitioned by client IP, so
     /// they only work per visitor when the real client address reaches the app (Hetzner LB proxy protocol +
-    /// ingress-nginx <c>use-proxy-protocol</c>, see docs/CLIENT_IP.md). If every request appears to come from the
-    /// load balancer's address, every visitor shares a single bucket.
+    /// ingress-nginx <c>use-proxy-protocol</c>, see docs/CLIENT_IP.md). If every request appeared to come from the
+    /// load balancer's address, every visitor would share a single bucket - verify with /api/diagnostics/client-ip.
     /// </summary>
     public class RateLimitConfiguration
     {
@@ -12,13 +12,12 @@
         /// Requests per minute and client IP for unauthenticated traffic (no or invalid ARC-14 token) that has no
         /// dedicated bucket below.
         /// </summary>
-        public int AnonymousPerMinute { get; set; } = 300;
+        public int AnonymousPerMinute { get; set; } = 60;
 
         /// <summary>
-        /// Requests per minute and Algorand address for callers holding a valid ARC-14 token. Kept above
-        /// <see cref="AnonymousPerMinute"/> so signing requests still buys headroom.
+        /// Requests per minute and Algorand address for callers holding a valid ARC-14 token.
         /// </summary>
-        public int AuthenticatedPerMinute { get; set; } = 600;
+        public int AuthenticatedPerMinute { get; set; } = 300;
 
         /// <summary>
         /// Requests per minute and client IP for <c>/api/asset/image/*</c>. It has its own bucket because a single
