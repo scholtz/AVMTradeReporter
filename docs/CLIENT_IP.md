@@ -17,7 +17,8 @@ browser ──TCP──▶ Hetzner Load Balancer ──TCP──▶ ingress-ngin
   bucket.
 - **Status: verified, client IP lost (2026-12-04, #47).** `/api/diagnostics/client-ip` on stage returned
   `188.34.137.167` (the address `de-4.biatec.io` resolves to) for a caller whose public IP was `89.233.144.62`.
-  Every per-IP bucket is therefore site-wide. Interim: the anonymous (600/min) and image (20000/min) defaults are
+  Every per-IP bucket is therefore site-wide. The Algorand mainnet and Voi production APIs resolve to the same
+  address (same LB / ingress), so the same applies there. Interim: the anonymous (600/min) and image (20000/min) defaults are
   sized for one shared bucket. Lower them again once the fix below is in place and verified.
 - Besides proxy protocol, `externalTrafficPolicy: Cluster` on the ingress controller Service also SNATs the client
   address to a node IP. If the LB targets nodes directly, `externalTrafficPolicy: Local` is the alternative fix.

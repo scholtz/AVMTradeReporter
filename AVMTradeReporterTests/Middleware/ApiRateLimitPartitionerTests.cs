@@ -112,6 +112,14 @@ namespace AVMTradeReporterTests.Middleware
         }
 
         [Test]
+        public void SendingAToken_NeverShrinksTheBudget()
+        {
+            var limits = new RateLimitConfiguration();
+
+            Assert.That(limits.AuthenticatedPerMinute, Is.GreaterThanOrEqualTo(limits.AnonymousPerMinute));
+        }
+
+        [Test]
         public void Budgets_AreConfigurable()
         {
             var config = new AppConfiguration { RateLimit = new RateLimitConfiguration { AssetImagePerMinute = 2 } };
