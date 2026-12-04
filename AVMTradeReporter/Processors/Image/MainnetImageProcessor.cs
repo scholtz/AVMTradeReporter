@@ -347,8 +347,9 @@ namespace AVMTradeReporter.Processors.Image
             {
                 // Another pod on the shared volume may have refreshed it meanwhile.
                 cached = await ReadCacheAsync(byIdLoader, fsPath, timeout.Token);
-                if (cached.IsFresh)
+                if (cached.IsFresh || IsBackedOff(assetId))
                 {
+                    // fresh, or a resolution that just finished backed this id off (race with the caller's check)
                     return cached.Response;
                 }
                 var budget = cached.Kind == CachedKind.None ? _newIdResolveBudget : _cachedIdRefreshBudget;
