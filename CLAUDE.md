@@ -468,7 +468,8 @@ Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
   it persists a tombstone for every unknown id.
 - A failed refresh of a stale real icon keeps serving it and backs off **in memory**. Never
   fake the mtime: a backed-off icon must stay "stale" so it keeps the short Cache-Control.
-- Cache writes are temp-file (`.tmp/`, swept at startup) + rename and never throw.
+- Cache writes are temp-file (`.tmp/`, swept when the processor singleton is first created, i.e. on
+  the first image request) + rename and never throw.
 
 The same incident showed the image endpoint inside the 60/min anonymous rate-limit bucket (one
 page embeds dozens of icons, so ~50 icon requests already got 429). It now has its own bucket

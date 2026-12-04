@@ -419,10 +419,11 @@ namespace AVMTradeReporter.Processors.Image
                 foreach (var source in _mainnetSources)
                 {
                     var lookup = await source.LoadImageAsync(assetId, cancellationToken);
-                    // Replacing an existing icon needs the old size floor too: a provider's generic tiny "no logo" PNG or
-                    // a cut-off body must never overwrite a working icon. A first resolution accepts small PNGs.
+                    // Replacing a regular-size icon needs the old size floor too: a provider's generic tiny "no logo"
+                    // PNG or a cut-off body must never overwrite it. A first resolution, or the refresh of an icon that
+                    // is itself small (a flat logo), accepts small PNGs.
                     if (lookup.Status == AssetImageLookupStatus.Found && IsUsableImage(lookup.Image)
-                        && (!cached.IsIcon || lookup.Image.Length >= MinLegacyIconBytes))
+                        && (!cached.IsIcon || lookup.Image.Length >= MinLegacyIconBytes || cached.Data.Length < MinLegacyIconBytes))
                     {
                         if (!await byIdLoader.SaveImageAsync(fsPath, lookup.Image))
                         {

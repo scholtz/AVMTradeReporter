@@ -305,6 +305,22 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task SmallCachedIcon_CanBeRefreshed()
+        {
+            var small = RealIcon(46, length: 150);
+            SeedCache(916, small, TimeSpan.FromDays(8));
+            var source = new FakeSource(AssetImageLookup.Found(small));
+            var processor = Processor(source);
+
+            await processor.GetImageAsync(916, CancellationToken.None);
+            await processor.WhenResolvedAsync(916);
+            var refreshed = await processor.GetImageAsync(916, CancellationToken.None);
+
+            Assert.That(refreshed.IsIcon && !refreshed.IsStale, Is.True, "a small flat-logo icon must not stay stale forever");
+            Assert.That(source.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
         public async Task FoundIconThatCannotBeCached_IsNotReDownloadedOnEveryView()
         {
             // the cache target is a directory, so every save fails (stands in for a full/read-only volume)
