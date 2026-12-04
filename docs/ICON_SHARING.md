@@ -38,10 +38,23 @@ Two subdirectories:
    deployment can reuse it via step 2 without ever calling Tinyman/Pera itself.
 4. Fall back to a 1x1 transparent placeholder PNG, cached only under the id-keyed path (never
    written to `by-unitname`, so it doesn't block a future real resolution for that ticker).
-   The placeholder is a **negative-cache entry**, not an icon: it's retried after
-   `MainnetImageProcessor.NegativeCacheRetryInterval` (1 hour), and so is any cached file that
-   fails `IsUsableImage` (not a PNG, e.g. an error body). A request whose client disconnects mid-lookup
-   never writes anything (cancellation propagates out of the providers).
+   A placeholder is a **negative-cache entry**, not an icon. Providers report a typed outcome
+   (`AssetImageLookupStatus`: Found / NoIcon / NotFound / Failed), and the miss is cached by kind:
+   - any provider **Failed** (429/5xx/timeout) - `Placeholder`, retried after
+     `NegativeCacheRetryInterval` (1 hour). A cached file that fails `IsUsableImage` (not a PNG)
+     is treated the same.
+   - asset known but no icon anywhere (**NoIcon**) - `MissingIconPlaceholder` (a different 1x1
+     transparent PNG), retried after `ConfirmedMissRetryInterval` (1 day), so thousands of
+     icon-less ASAs don't become hourly provider traffic.
+   - no provider knows the id (**NotFound** everywhere) - nothing is persisted, so walking
+     random ids can't fill the volume. On mainnet the asset repository (which persists algod
+     tombstones) is only consulted after a provider found an icon.
+
+   Resolution is single-flight per asset id and runs on its own 60 s timeout, not the request's
+   token: a client that disconnects stops waiting, but the lookup completes and its genuine
+   result is cached, so a client abort can never cause a placeholder write. A process-wide
+   budget (`RateLimit:AssetImageResolvesPerMinute`, default 300) bounds upstream work; over budget
+   the request gets the cached icon or a placeholder and nothing is persisted.
 
    2026-12-04 (AVMTradeReporter#47): ALGO (0) and USDC (31566704) showed no icon on production.
    A transient failure (client abort, provider 429/5xx/timeout) had cached the placeholder, and
@@ -95,11 +108,10 @@ The refresh is fail-safe in both directions:
 - A fresh result only replaces the cached file if it passes `IsUsableImage` (a PNG, by signature,
   that isn't the 1x1 placeholder; no size floor, since flat logos can be ~150-byte PNGs) - a failed
   HTTP call, a 404, or an error/garbage body never overwrites a working cached icon.
-- Upstream resolution is serialized per asset (striped `SemaphoreSlim`s), so concurrent requests
-  for an expired entry query the providers once. Before writing a placeholder or back-dating an
-  mtime, the processor checks whether another pod on the shared volume wrote the file meanwhile.
-- Ids the asset repository doesn't know (null: nonexistent/destroyed) never reach the providers
-  and leave no file, so walking random ids can't amplify into provider traffic or volume usage.
+- Stale-while-revalidate: a stale real icon is served immediately while the refresh runs in the
+  background (single-flight per asset id, so a slow asset never blocks another).
+- Before writing a placeholder or back-dating an mtime, the processor checks whether another pod on
+  the shared volume wrote the file meanwhile.
 - If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served (not the
-  placeholder), and its mtime is moved so the next attempt happens after
-  `NegativeCacheRetryInterval` rather than on every request.
+  placeholder), and its mtime is moved so the next attempt happens after the miss's retry interval
+  (1 h transient, 1 day confirmed) rather than on every request.

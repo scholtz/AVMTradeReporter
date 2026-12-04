@@ -23,8 +23,18 @@ namespace AVMTradeReporter.Model.Configuration
         /// Requests per minute and client IP for <c>/api/asset/image/*</c>. It has its own bucket because a single
         /// page (Assets, Pools, Trades) embeds dozens of icons as plain &lt;img&gt; tags, so a 60/min budget shared
         /// with the rest of the anonymous API is used up by one page view and the icons come back as 429. The
-        /// endpoint serves files from the on-disk cache, so it's cheap.
+        /// endpoint serves cache hits from disk; cache misses are bounded separately by
+        /// <see cref="AssetImageResolvesPerMinute"/>.
         /// </summary>
         public int AssetImagePerMinute { get; set; } = 3000;
+
+        /// <summary>
+        /// Process-wide budget of icon cache misses/expiries resolved upstream per minute (Tinyman/Pera requests,
+        /// asset lookups, cache writes). Over budget, requests get the cached icon or a placeholder and nothing is
+        /// persisted, so a client walking random asset ids can't turn the generous per-IP image budget into provider
+        /// traffic (getting our egress IP throttled) or volume growth. A cold cache fills at up to this many icons a
+        /// minute.
+        /// </summary>
+        public int AssetImageResolvesPerMinute { get; set; } = 300;
     }
 }

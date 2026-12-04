@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Net;
 
 namespace AVMTradeReporter.Processors.Image
 {
@@ -14,27 +15,29 @@ namespace AVMTradeReporter.Processors.Image
 
         public string Name => "tinyman";
 
-        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+        public async Task<AssetImageLookup> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             try
             {
                 var remoteUrl = $"https://asa-list.tinyman.org/assets/{assetId}/icon.png";
                 using var response = await ImageHttpClient.Instance.GetAsync(remoteUrl, cancellationToken);
 
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    // not in Tinyman's list - says nothing about whether the asset exists
+                    return AssetImageLookup.NotFound;
+                }
                 if (!response.IsSuccessStatusCode)
                 {
-                    if (response.StatusCode != System.Net.HttpStatusCode.NotFound)
-                    {
-                        _logger.LogWarning("Tinyman icon lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
-                    }
-                    return Array.Empty<byte>();
+                    _logger.LogWarning("Tinyman icon lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
+                    return AssetImageLookup.Failed;
                 }
                 if (response.Content.Headers.ContentType?.MediaType != "image/png")
                 {
-                    return Array.Empty<byte>();
+                    return AssetImageLookup.NoIcon;
                 }
 
-                return await response.Content.ReadAsByteArrayAsync(cancellationToken);
+                return AssetImageLookup.Found(await response.Content.ReadAsByteArrayAsync(cancellationToken));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -44,7 +47,7 @@ namespace AVMTradeReporter.Processors.Image
             {
                 // includes HttpClient timeouts (TaskCanceledException without our token being cancelled)
                 _logger.LogWarning(ex, "Tinyman icon lookup for asset {AssetId} failed", assetId);
-                return Array.Empty<byte>();
+                return AssetImageLookup.Failed;
             }
         }
     }

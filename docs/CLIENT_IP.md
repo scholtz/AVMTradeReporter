@@ -52,7 +52,7 @@ to speak proxy protocol. Route them to the backend Service instead.
 
 ```sh
 curl https://api.algorand.scan.biatec.io/api/diagnostics/client-ip
-# {"clientIp":"<your public IP>","originalForwardedFor":"...","forwardedFor":"","scheme":"https"}
+# {"clientIp":"<your public IP>"}
 ```
 
 Run it from two different networks (e.g. office and phone hotspot). If each shows its own public IP, per-client

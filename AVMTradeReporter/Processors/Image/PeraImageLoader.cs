@@ -1,5 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Net;
 using System.Net.Http.Headers;
 
 namespace AVMTradeReporter.Processors.Image
@@ -22,7 +23,7 @@ namespace AVMTradeReporter.Processors.Image
 
         public string Name => "pera";
 
-        public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+        public async Task<AssetImageLookup> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
         {
             try
             {
@@ -31,36 +32,43 @@ namespace AVMTradeReporter.Processors.Image
                 using var request = new HttpRequestMessage(HttpMethod.Get, url);
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
                 using var response = await ImageHttpClient.Instance.SendAsync(request, cancellationToken);
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return AssetImageLookup.NotFound;
+                }
                 if (!response.IsSuccessStatusCode)
                 {
-                    if (response.StatusCode != System.Net.HttpStatusCode.NotFound)
-                    {
-                        _logger.LogWarning("Pera asset lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
-                    }
-                    return Array.Empty<byte>();
+                    _logger.LogWarning("Pera asset lookup for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)response.StatusCode);
+                    return AssetImageLookup.Failed;
                 }
                 var json = await response.Content.ReadAsStringAsync(cancellationToken);
                 var data = Newtonsoft.Json.JsonConvert.DeserializeObject<AssetData>(json);
                 if (data == null || string.IsNullOrEmpty(data.Logo))
                 {
-                    return Array.Empty<byte>();
+                    // Pera knows the asset, it just has no logo
+                    return AssetImageLookup.NoIcon;
                 }
                 if (!Uri.TryCreate(data.Logo, UriKind.Absolute, out var logoUri) || (logoUri.Scheme != Uri.UriSchemeHttps && logoUri.Scheme != Uri.UriSchemeHttp))
                 {
-                    return Array.Empty<byte>();
+                    return AssetImageLookup.NoIcon;
                 }
                 using var imageResponse = await ImageHttpClient.Instance.GetAsync(logoUri, cancellationToken);
+                if (imageResponse.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return AssetImageLookup.NoIcon;
+                }
                 if (!imageResponse.IsSuccessStatusCode)
                 {
                     _logger.LogWarning("Pera logo download for asset {AssetId} failed with HTTP {StatusCode}", assetId, (int)imageResponse.StatusCode);
-                    return Array.Empty<byte>();
+                    return AssetImageLookup.Failed;
                 }
                 var imageData = await imageResponse.Content.ReadAsByteArrayAsync(cancellationToken);
                 if (imageData.Length < PngSignature.Length || !imageData.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
                 {
-                    return Array.Empty<byte>();
+                    // logo exists but isn't a PNG (we only serve image/png)
+                    return AssetImageLookup.NoIcon;
                 }
-                return imageData;
+                return AssetImageLookup.Found(imageData);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -70,7 +78,7 @@ namespace AVMTradeReporter.Processors.Image
             {
                 // includes HttpClient timeouts (TaskCanceledException without our token being cancelled)
                 _logger.LogWarning(ex, "Pera icon lookup for asset {AssetId} failed", assetId);
-                return Array.Empty<byte>();
+                return AssetImageLookup.Failed;
             }
         }
     }

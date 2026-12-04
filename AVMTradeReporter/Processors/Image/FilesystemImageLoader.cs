@@ -2,6 +2,9 @@
 {
     public class FilesystemImageLoader
     {
+        /// <summary>Subfolder (on the same volume, so the rename stays atomic) that holds in-progress writes.</summary>
+        public const string TempFolderName = ".tmp";
+
         private readonly string _imageDirectory;
         public FilesystemImageLoader(string imageDirectory)
         {
@@ -30,33 +33,76 @@
 
         /// <summary>
         /// Writes via a unique temp file + rename, so concurrent requests for the same icon never observe (and serve,
-        /// with a week-long browser cache header) a half-written file. On Linux the rename atomically replaces the
-        /// target even while it's being read; on Windows it fails while another request has the target open, which
-        /// is treated as "another writer/reader won" - the icon simply gets written on a later request.
+        /// with a week-long browser cache header) a half-written file. Never throws: the cache is best-effort, and a
+        /// failed write (full volume, a target locked by a concurrent reader on Windows, ...) must not fail a request
+        /// that already has its image. Returns whether the file was written. Temp files orphaned by a killed pod are
+        /// removed by <see cref="SweepTempFiles"/>.
         /// </summary>
-        public async Task SaveImageAsync(string imageName, byte[] imageData)
+        public async Task<bool> SaveImageAsync(string imageName, byte[] imageData)
         {
             var filePath = Path.Combine(_imageDirectory, imageName);
-            Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? string.Empty);
-            var tempPath = $"{filePath}.{Guid.NewGuid():N}.tmp";
+            var tempDirectory = Path.Combine(_imageDirectory, TempFolderName);
+            var tempPath = Path.Combine(tempDirectory, $"{Path.GetFileName(imageName)}.{Guid.NewGuid():N}.tmp");
             try
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(filePath) ?? _imageDirectory);
+                Directory.CreateDirectory(tempDirectory);
                 await File.WriteAllBytesAsync(tempPath, imageData);
-                try
-                {
-                    File.Move(tempPath, filePath, overwrite: true);
-                }
-                catch (Exception ex) when ((ex is IOException || ex is UnauthorizedAccessException) && File.Exists(filePath))
-                {
-                    // target locked by a concurrent reader/writer (Windows) - see summary
-                }
+                File.Move(tempPath, filePath, overwrite: true);
+                return true;
+            }
+            catch
+            {
+                return false;
             }
             finally
             {
-                if (File.Exists(tempPath))
+                try
                 {
-                    File.Delete(tempPath);
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
                 }
+                catch
+                {
+                    // left for SweepTempFiles
+                }
+            }
+        }
+
+        /// <summary>
+        /// Deletes in-progress write files older than <paramref name="olderThan"/> - leftovers of a pod killed
+        /// between write and rename. Best-effort.
+        /// </summary>
+        public void SweepTempFiles(TimeSpan olderThan)
+        {
+            try
+            {
+                var tempDirectory = Path.Combine(_imageDirectory, TempFolderName);
+                if (!Directory.Exists(tempDirectory))
+                {
+                    return;
+                }
+                var cutoff = DateTime.UtcNow - olderThan;
+                foreach (var file in Directory.EnumerateFiles(tempDirectory, "*.tmp"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoff)
+                        {
+                            File.Delete(file);
+                        }
+                    }
+                    catch
+                    {
+                        // best-effort
+                    }
+                }
+            }
+            catch
+            {
+                // best-effort
             }
         }
 

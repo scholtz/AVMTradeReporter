@@ -1,5 +1,6 @@
 using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Processors.Image;
+using AVMTradeReporter.Repository;
 using Microsoft.Extensions.Options;
 using Moq;
 
@@ -15,16 +16,22 @@ namespace AVMTradeReporterTests.Image
     {
         private sealed class FakeSource : IAssetImageSource
         {
-            private readonly Func<ulong, CancellationToken, byte[]> _load;
-            private readonly TimeSpan _delay;
+            private readonly Func<ulong, CancellationToken, AssetImageLookup> _load;
+            private readonly Func<ulong, TimeSpan> _delay;
             private int _calls;
             public int Calls => _calls;
-            public FakeSource(Func<ulong, CancellationToken, byte[]> load, TimeSpan delay = default) { _load = load; _delay = delay; }
+            public FakeSource(Func<ulong, CancellationToken, AssetImageLookup> load, Func<ulong, TimeSpan>? delay = null)
+            {
+                _load = load;
+                _delay = delay ?? (_ => TimeSpan.Zero);
+            }
+            public FakeSource(AssetImageLookup result, TimeSpan delay = default) : this((_, _) => result, _ => delay) { }
             public string Name => "fake";
-            public async Task<byte[]> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
+            public async Task<AssetImageLookup> LoadImageAsync(ulong assetId, CancellationToken cancellationToken)
             {
                 Interlocked.Increment(ref _calls);
-                if (_delay > TimeSpan.Zero) await Task.Delay(_delay, cancellationToken);
+                var delay = _delay(assetId);
+                if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken);
                 return _load(assetId, cancellationToken);
             }
         }
@@ -55,11 +62,10 @@ namespace AVMTradeReporterTests.Image
         }
 
         private MainnetImageProcessor Processor(params IAssetImageSource[] sources) =>
-            Processor(new MockAssetRepository(), sources);
+            Processor(new MockAssetRepository(), new AppConfiguration(), sources);
 
-        private MainnetImageProcessor Processor(AVMTradeReporter.Repository.IAssetRepository repository, params IAssetImageSource[] sources) =>
-            new MainnetImageProcessor(repository, Options.Create(new AppConfiguration()),
-                logger: null, mainnetSources: sources, imagesRoot: _root);
+        private MainnetImageProcessor Processor(IAssetRepository repository, AppConfiguration config, params IAssetImageSource[] sources) =>
+            new MainnetImageProcessor(repository, Options.Create(config), logger: null, mainnetSources: sources, imagesRoot: _root);
 
         private string CacheFile(ulong assetId) => Path.Combine(_root, "mainnet-v1.0", $"{assetId}.png");
 
@@ -78,7 +84,7 @@ namespace AVMTradeReporterTests.Image
             // which would have kept serving it for five more days.
             var icon = RealIcon(1);
             SeedCache(0, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(2));
-            var source = new FakeSource((_, _) => icon);
+            var source = new FakeSource(AssetImageLookup.Found(icon));
 
             var image = await Processor(source).LoadImageAsync(0, CancellationToken.None);
 
@@ -88,10 +94,10 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
-        public async Task FreshPlaceholder_IsServedWithoutHittingProviders()
+        public async Task FreshTransientPlaceholder_IsServedWithoutHittingProviders()
         {
             SeedCache(123, MainnetImageProcessor.Placeholder, TimeSpan.FromMinutes(10));
-            var source = new FakeSource((_, _) => RealIcon(2));
+            var source = new FakeSource(AssetImageLookup.Found(RealIcon(2)));
 
             var image = await Processor(source).LoadImageAsync(123, CancellationToken.None);
 
@@ -100,11 +106,11 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
-        public async Task CorruptTinyCachedFile_IsTreatedAsNegativeEntryNotAsIcon()
+        public async Task NonPngCachedFile_IsTreatedAsNegativeEntryNotAsIcon()
         {
             SeedCache(31566704, new byte[] { 1, 2, 3 }, TimeSpan.FromHours(2));
             var icon = RealIcon(3);
-            var source = new FakeSource((_, _) => icon);
+            var source = new FakeSource(AssetImageLookup.Found(icon));
 
             var image = await Processor(source).LoadImageAsync(31566704, CancellationToken.None);
 
@@ -112,166 +118,230 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
-        public void ClientAbortDuringLookup_PropagatesAndPersistsNothing()
+        public async Task ClientAbortDuringLookup_StopsWaiting_ButTheGenuineResultIsStillCached()
         {
-            using var cts = new CancellationTokenSource();
-            var source = new FakeSource((_, ct) =>
-            {
-                cts.Cancel(); // the browser navigates away while the provider is being queried
-                ct.ThrowIfCancellationRequested();
-                return Array.Empty<byte>();
-            });
+            var icon = RealIcon(4);
+            var source = new FakeSource(AssetImageLookup.Found(icon), delay: TimeSpan.FromMilliseconds(300));
+            var processor = Processor(source);
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(50)); // browser navigates away
 
-            Assert.That(async () => await Processor(source).LoadImageAsync(0, cts.Token),
-                Throws.InstanceOf<OperationCanceledException>());
-            Assert.That(File.Exists(CacheFile(0)), Is.False, "an aborted request must never cache a placeholder");
+            Assert.That(async () => await processor.LoadImageAsync(0, cts.Token), Throws.InstanceOf<OperationCanceledException>());
+            await processor.WhenResolvedAsync(0);
+
+            Assert.That(File.ReadAllBytes(CacheFile(0)), Is.EqualTo(icon), "the abandoned lookup completes and caches the real icon");
+            Assert.That(await processor.LoadImageAsync(0, CancellationToken.None), Is.EqualTo(icon));
+            Assert.That(source.Calls, Is.EqualTo(1));
         }
 
         [Test]
-        public void SourceThatSwallowsCancellation_StillPersistsNothing()
+        public async Task SourceThrowing_PersistsNothing()
         {
-            using var cts = new CancellationTokenSource();
-            var source = new FakeSource((_, _) =>
-            {
-                cts.Cancel();
-                return Array.Empty<byte>(); // a misbehaving source returns "no icon" instead of throwing
-            });
+            var source = new FakeSource((_, _) => throw new InvalidOperationException("boom"));
 
-            Assert.That(async () => await Processor(source).LoadImageAsync(0, cts.Token),
-                Throws.InstanceOf<OperationCanceledException>());
-            Assert.That(File.Exists(CacheFile(0)), Is.False);
+            var image = await Processor(source).LoadImageAsync(0, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(File.Exists(CacheFile(0)), Is.False, "an unexpected failure must never cache a placeholder");
         }
 
         [Test]
-        public async Task AllProvidersFail_CachesPlaceholderAsShortLivedNegativeEntry()
+        public async Task TransientProviderFailure_CachesShortLivedPlaceholder()
         {
-            var first = new FakeSource((_, _) => Array.Empty<byte>());
-            var second = new FakeSource((_, _) => MainnetImageProcessor.Placeholder);
+            var first = new FakeSource(AssetImageLookup.Failed);
+            var second = new FakeSource(AssetImageLookup.NoIcon);
 
             var image = await Processor(first, second).LoadImageAsync(5, CancellationToken.None);
 
             Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
-            Assert.That(first.Calls, Is.EqualTo(1));
-            Assert.That(second.Calls, Is.EqualTo(1));
-            Assert.That(File.ReadAllBytes(CacheFile(5)), Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(first.Calls + second.Calls, Is.EqualTo(2));
+            Assert.That(File.ReadAllBytes(CacheFile(5)), Is.EqualTo(MainnetImageProcessor.Placeholder), "any failed provider makes it a transient (1 h) miss");
+        }
+
+        [Test]
+        public async Task ConfirmedMiss_IsCachedForADay_NotRetriedHourly()
+        {
+            var source = new FakeSource(AssetImageLookup.NoIcon);
+            var processor = Processor(new FakeSource(AssetImageLookup.NotFound), source);
+
+            await processor.LoadImageAsync(6, CancellationToken.None);
+            Assert.That(File.ReadAllBytes(CacheFile(6)), Is.EqualTo(MainnetImageProcessor.MissingIconPlaceholder));
+
+            File.SetLastWriteTimeUtc(CacheFile(6), DateTime.UtcNow - TimeSpan.FromHours(5));
+            var image = await processor.LoadImageAsync(6, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(source.Calls, Is.EqualTo(1), "an asset that has no icon must not cost provider requests every hour");
+        }
+
+        [Test]
+        public async Task IdNoProviderKnows_PersistsNothing_AndNeverTouchesTheAssetRepository()
+        {
+            var repository = new Mock<IAssetRepository>(MockBehavior.Strict); // any call fails the test
+            var source = new FakeSource(AssetImageLookup.NotFound);
+
+            var image = await Processor(repository.Object, new AppConfiguration(), source, source).LoadImageAsync(18446744073709551000UL, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(File.Exists(CacheFile(18446744073709551000UL)), Is.False, "random ids must not fill the images volume");
+        }
+
+        [Test]
+        public async Task ResolveBudget_BoundsUpstreamWork_AndPersistsNothingOverBudget()
+        {
+            var config = new AppConfiguration { RateLimit = new RateLimitConfiguration { AssetImageResolvesPerMinute = 1 } };
+            var source = new FakeSource(AssetImageLookup.Found(RealIcon(7)));
+            var processor = Processor(new MockAssetRepository(), config, source);
+
+            await processor.LoadImageAsync(70, CancellationToken.None);
+            var overBudget = await processor.LoadImageAsync(71, CancellationToken.None);
+
+            Assert.That(source.Calls, Is.EqualTo(1));
+            Assert.That(overBudget, Is.EqualTo(MainnetImageProcessor.Placeholder));
+            Assert.That(File.Exists(CacheFile(71)), Is.False);
         }
 
         [Test]
         public async Task FirstProviderFails_SecondProviderIconIsUsed()
         {
-            var icon = RealIcon(4);
-            var first = new FakeSource((_, _) => Array.Empty<byte>());
-            var second = new FakeSource((_, _) => icon);
+            var icon = RealIcon(8);
 
-            var image = await Processor(first, second).LoadImageAsync(6, CancellationToken.None);
+            var image = await Processor(new FakeSource(AssetImageLookup.Failed), new FakeSource(AssetImageLookup.Found(icon)))
+                .LoadImageAsync(8, CancellationToken.None);
 
             Assert.That(image, Is.EqualTo(icon));
         }
 
         [Test]
-        public async Task StaleRealIcon_FailedRefreshKeepsIconAndBacksOff()
+        public async Task StaleRealIcon_IsServedImmediately_FailedRefreshKeepsItAndBacksOff()
         {
-            var oldIcon = RealIcon(5);
-            SeedCache(7, oldIcon, TimeSpan.FromDays(8));
-            var source = new FakeSource((_, _) => Array.Empty<byte>());
+            var oldIcon = RealIcon(9);
+            SeedCache(9, oldIcon, TimeSpan.FromDays(8));
+            var source = new FakeSource(AssetImageLookup.Failed, delay: TimeSpan.FromMilliseconds(200));
             var processor = Processor(source);
 
-            var first = await processor.LoadImageAsync(7, CancellationToken.None);
-            var second = await processor.LoadImageAsync(7, CancellationToken.None);
+            var first = await processor.LoadImageAsync(9, CancellationToken.None);
+            Assert.That(first, Is.EqualTo(oldIcon), "a stale icon is served right away, not after the refresh");
+            await processor.WhenResolvedAsync(9);
+            var second = await processor.LoadImageAsync(9, CancellationToken.None);
 
-            Assert.That(first, Is.EqualTo(oldIcon), "a failed refresh must never destroy a working icon");
-            Assert.That(second, Is.EqualTo(oldIcon));
+            Assert.That(second, Is.EqualTo(oldIcon), "a failed refresh must never destroy a working icon");
             Assert.That(source.Calls, Is.EqualTo(1), "after a failed refresh the next attempt waits for the retry interval");
-            Assert.That(File.ReadAllBytes(CacheFile(7)), Is.EqualTo(oldIcon));
+            Assert.That(File.ReadAllBytes(CacheFile(9)), Is.EqualTo(oldIcon));
         }
 
         [Test]
-        public async Task StaleRealIcon_BackOffExpires_RefreshIsRetried()
+        public async Task StaleRealIcon_SuccessfulBackgroundRefreshReplacesIt()
         {
-            var oldIcon = RealIcon(6);
-            var newIcon = RealIcon(7);
-            // mtime as left by a failed refresh that happened more than NegativeCacheRetryInterval ago
-            SeedCache(8, oldIcon, MainnetImageProcessor.RefreshInterval + TimeSpan.FromMinutes(5));
-            var source = new FakeSource((_, _) => newIcon);
+            var oldIcon = RealIcon(10);
+            var newIcon = RealIcon(11);
+            SeedCache(10, oldIcon, MainnetImageProcessor.RefreshInterval + TimeSpan.FromMinutes(5));
+            var processor = Processor(new FakeSource(AssetImageLookup.Found(newIcon)));
 
-            var image = await Processor(source).LoadImageAsync(8, CancellationToken.None);
+            Assert.That(await processor.LoadImageAsync(10, CancellationToken.None), Is.EqualTo(oldIcon));
+            await processor.WhenResolvedAsync(10);
 
-            Assert.That(image, Is.EqualTo(newIcon));
+            Assert.That(await processor.LoadImageAsync(10, CancellationToken.None), Is.EqualTo(newIcon));
+        }
+
+        [Test]
+        public async Task SmallButValidPngIcon_IsAcceptedAndKept()
+        {
+            // a flat logo can be a ~150-byte PNG; it must never be mistaken for "no icon" and replaced by a placeholder
+            var small = RealIcon(12, length: 150);
+            var processor = Processor(new FakeSource(AssetImageLookup.Found(small)));
+
+            Assert.That(await processor.LoadImageAsync(12, CancellationToken.None), Is.EqualTo(small));
+            Assert.That(File.ReadAllBytes(CacheFile(12)), Is.EqualTo(small));
         }
 
         [Test]
         public async Task FreshRealIcon_IsServedFromCache()
         {
-            var icon = RealIcon(8);
-            SeedCache(9, icon, TimeSpan.FromDays(1));
-            var source = new FakeSource((_, _) => RealIcon(9));
+            var icon = RealIcon(13);
+            SeedCache(13, icon, TimeSpan.FromDays(1));
+            var source = new FakeSource(AssetImageLookup.Found(RealIcon(14)));
 
-            var image = await Processor(source).LoadImageAsync(9, CancellationToken.None);
+            var image = await Processor(source).LoadImageAsync(13, CancellationToken.None);
 
             Assert.That(image, Is.EqualTo(icon));
             Assert.That(source.Calls, Is.Zero);
         }
 
         [Test]
-        public async Task SmallButValidPngIcon_IsAcceptedAndKept()
-        {
-            // a flat logo can be a ~150-byte PNG; it must never be mistaken for "no icon" and replaced by the placeholder
-            var small = RealIcon(10, length: 150);
-            SeedCache(10, small, MainnetImageProcessor.RefreshInterval + TimeSpan.FromDays(1));
-            var source = new FakeSource((_, _) => small);
-
-            var image = await Processor(source).LoadImageAsync(10, CancellationToken.None);
-
-            Assert.That(image, Is.EqualTo(small));
-            Assert.That(File.ReadAllBytes(CacheFile(10)), Is.EqualTo(small));
-        }
-
-        [Test]
-        public async Task UnknownAsset_SkipsProvidersAndPersistsNothing()
-        {
-            var repository = new Moq.Mock<AVMTradeReporter.Repository.IAssetRepository>();
-            repository.Setup(r => r.GetAssetAsync(It.IsAny<ulong>(), It.IsAny<CancellationToken>()))
-                .ReturnsAsync((AVMTradeReporter.Model.Data.BiatecAsset?)null);
-            var source = new FakeSource((_, _) => RealIcon(11));
-
-            var image = await Processor(repository.Object, source).LoadImageAsync(18446744073709551000UL, CancellationToken.None);
-
-            Assert.That(image, Is.EqualTo(MainnetImageProcessor.Placeholder));
-            Assert.That(source.Calls, Is.Zero, "random/unknown ids must not cost provider requests");
-            Assert.That(File.Exists(CacheFile(18446744073709551000UL)), Is.False, "random/unknown ids must not fill the images volume");
-        }
-
-        [Test]
         public async Task IconWrittenByAnotherPodDuringLookup_IsNotOverwrittenByPlaceholder()
         {
-            var otherPodsIcon = RealIcon(12);
-            SeedCache(12, MainnetImageProcessor.Placeholder, TimeSpan.FromHours(2));
+            var otherPodsIcon = RealIcon(15);
+            SeedCache(15, MainnetImageProcessor.Placeholder, TimeSpan.FromHours(2));
             var source = new FakeSource((_, _) =>
             {
                 // another API pod sharing the volume resolves the icon while our provider call fails
-                File.WriteAllBytes(CacheFile(12), otherPodsIcon);
-                File.SetLastWriteTimeUtc(CacheFile(12), DateTime.UtcNow);
-                return Array.Empty<byte>();
+                File.WriteAllBytes(CacheFile(15), otherPodsIcon);
+                File.SetLastWriteTimeUtc(CacheFile(15), DateTime.UtcNow);
+                return AssetImageLookup.Failed;
             });
 
-            var image = await Processor(source).LoadImageAsync(12, CancellationToken.None);
+            var image = await Processor(source).LoadImageAsync(15, CancellationToken.None);
 
             Assert.That(image, Is.EqualTo(otherPodsIcon));
-            Assert.That(File.ReadAllBytes(CacheFile(12)), Is.EqualTo(otherPodsIcon));
+            Assert.That(File.ReadAllBytes(CacheFile(15)), Is.EqualTo(otherPodsIcon));
         }
 
         [Test]
         public async Task ConcurrentRequestsForAnExpiredEntry_ResolveUpstreamOnce()
         {
-            var icon = RealIcon(13);
-            SeedCache(13, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(2));
-            var source = new FakeSource((_, _) => icon, delay: TimeSpan.FromMilliseconds(200));
+            var icon = RealIcon(16);
+            SeedCache(16, MainnetImageProcessor.Placeholder, TimeSpan.FromDays(2));
+            var source = new FakeSource(AssetImageLookup.Found(icon), delay: TimeSpan.FromMilliseconds(200));
             var processor = Processor(source);
 
-            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => processor.LoadImageAsync(13, CancellationToken.None)));
+            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => processor.LoadImageAsync(16, CancellationToken.None)));
 
             Assert.That(results, Has.All.EqualTo(icon));
             Assert.That(source.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
+        public async Task SlowResolutionOfOneAsset_DoesNotBlockAnother()
+        {
+            // 17 and 17 + 256 would have shared a lock stripe in the earlier design
+            var source = new FakeSource((id, _) => AssetImageLookup.Found(RealIcon((int)(id % 1000))),
+                id => id == 17 ? TimeSpan.FromSeconds(2) : TimeSpan.Zero);
+            var processor = Processor(source);
+
+            var slow = processor.LoadImageAsync(17, CancellationToken.None);
+            var fast = processor.LoadImageAsync(17 + 256, CancellationToken.None);
+            var first = await Task.WhenAny(slow, fast);
+
+            Assert.That(first, Is.SameAs(fast));
+            await slow;
+        }
+
+        [Test]
+        public void SaveFailure_DoesNotThrow()
+        {
+            // the target path is an existing directory, so the rename fails
+            var loader = new FilesystemImageLoader(_root);
+            Directory.CreateDirectory(Path.Combine(_root, "blocked.png"));
+
+            Assert.That(async () => await loader.SaveImageAsync("blocked.png", RealIcon(18)), Throws.Nothing);
+            Assert.That(Directory.EnumerateFiles(Path.Combine(_root, FilesystemImageLoader.TempFolderName)), Is.Empty, "no temp file is left behind");
+        }
+
+        [Test]
+        public void OrphanedTempFiles_AreSwept()
+        {
+            var tempDir = Path.Combine(_root, FilesystemImageLoader.TempFolderName);
+            Directory.CreateDirectory(tempDir);
+            var orphan = Path.Combine(tempDir, "0.png.abc.tmp");
+            var inProgress = Path.Combine(tempDir, "1.png.def.tmp");
+            File.WriteAllBytes(orphan, new byte[] { 1 });
+            File.WriteAllBytes(inProgress, new byte[] { 1 });
+            File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddHours(-2));
+
+            new FilesystemImageLoader(_root).SweepTempFiles(TimeSpan.FromHours(1));
+
+            Assert.That(File.Exists(orphan), Is.False);
+            Assert.That(File.Exists(inProgress), Is.True);
         }
 
         [Test]

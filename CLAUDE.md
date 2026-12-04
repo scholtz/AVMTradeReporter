@@ -454,16 +454,17 @@ for a bigger algorithmic change.
 placeholder included, for the full 7-day refresh interval.
 
 Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
-- Only a file passing `IsUsableImage` (a PNG, by signature, that isn't the placeholder; no size
-  floor) is an icon (trusted 7 days). The placeholder or a non-PNG file is a negative entry,
-  retried after `NegativeCacheRetryInterval` (1 h). Unknown asset ids skip the providers and
-  persist nothing. Resolution is single-flight per asset.
-- `IAssetImageSource` implementations must rethrow `OperationCanceledException` when the request
-  token is cancelled. A disconnecting client must never cause a placeholder write.
-- A failed refresh of a stale real icon keeps serving it and backs off (mtime bump), never
-  replacing it with the placeholder.
-- Cache writes are temp-file + rename (`FilesystemImageLoader.SaveImageAsync`), so a concurrent
-  reader never serves a half-written icon with a week-long `Cache-Control`.
+- Only a file passing `IsUsableImage` (a PNG, by signature, that isn't a placeholder; no size
+  floor) is an icon (trusted 7 days, then stale-while-revalidate).
+- A miss is cached by the providers' typed outcome: Failed → `Placeholder` (1 h), NoIcon →
+  `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids).
+- Resolution is single-flight per asset id on its own timeout, never on the request token: a
+  disconnecting client stops waiting but can't cause a placeholder write. Any exception persists
+  nothing. A process-wide `AssetImageResolvesPerMinute` budget bounds upstream work.
+- On mainnet, don't call `IAssetRepository.GetAssetAsync` before a provider has found an icon:
+  it persists a tombstone for every unknown id.
+- A failed refresh of a stale real icon keeps serving it and backs off (mtime bump).
+- Cache writes are temp-file (`.tmp/`, swept at startup) + rename and never throw.
 
 The same incident showed the image endpoint inside the shared anonymous rate-limit bucket. It
 now has its own (`AppConfiguration:RateLimit:AssetImagePerMinute`; partition logic in

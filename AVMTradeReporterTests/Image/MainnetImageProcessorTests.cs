@@ -99,6 +99,9 @@ namespace AVMTradeReporterTests.Image
             var processor = CreateProcessor();
             using var cancellationTokenSource = new CancellationTokenSource();
 
+            // stale-while-revalidate: the stale icon is served once more while the refresh runs in the background
+            await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
+            await processor.WhenResolvedAsync(assetId);
             var imageData = await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
 
             Assert.That(imageData, Is.Not.EqualTo(wrongImage), "Stale wrong icon should have been replaced by a fresh resolution");
@@ -123,6 +126,8 @@ namespace AVMTradeReporterTests.Image
             var processor = CreateProcessor();
             using var cancellationTokenSource = new CancellationTokenSource();
 
+            await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
+            await processor.WhenResolvedAsync(assetId);
             var imageData = await processor.LoadImageAsync(assetId, cancellationTokenSource.Token);
 
             Assert.That(imageData, Is.EqualTo(oldImage), "Old cached icon should be kept when refresh finds nothing usable");

@@ -14,8 +14,9 @@ namespace AVMTradeReporterTests.Image
         {
             var loader = new PeraImageLoader();
             using var cancellationTokenSource = new CancellationTokenSource();
-            var bytes = await loader.LoadImageAsync(3054226103, cancellationTokenSource.Token);
-            Assert.That(bytes, Is.Not.Null, "Image bytes should not be null");
+            var lookup = await loader.LoadImageAsync(3054226103, cancellationTokenSource.Token);
+            Assert.That(lookup.Status, Is.EqualTo(AssetImageLookupStatus.Found));
+            var bytes = lookup.Image;
             Assert.That(bytes.Length, Is.GreaterThan(100), "Image bytes should not be empty");
         }
     }
