@@ -9,6 +9,14 @@ using System.Threading.RateLimiting;
 namespace AVMTradeReporter.Processors.Image
 {
     /// <summary>
+    /// Result of <see cref="MainnetImageProcessor.GetImageAsync"/>.
+    /// </summary>
+    /// <param name="Data">Icon bytes or <see cref="MainnetImageProcessor.Placeholder"/>.</param>
+    /// <param name="IsIcon">True for a real icon, false for a placeholder.</param>
+    /// <param name="IsStale">A cached icon past its refresh interval, served while a background refresh runs.</param>
+    public readonly record struct AssetImageResult(byte[] Data, bool IsIcon, bool IsStale);
+
+    /// <summary>
     /// Serves ASA icons from the on-disk cache (the shared images PV), resolving misses from Tinyman's ASA list and
     /// Pera's asset API on Algorand mainnet. See docs/ICON_SHARING.md. Cache freshness is the file's mtime:
     /// <list type="bullet">
@@ -22,11 +30,6 @@ namespace AVMTradeReporter.Processors.Image
     /// marker suppresses re-resolving it for <see cref="UnknownIdRetryInterval"/>.</item>
     /// </list>
     /// </summary>
-    /// <param name="Data">Icon bytes or <see cref="MainnetImageProcessor.Placeholder"/>.</param>
-    /// <param name="IsIcon">True for a real icon, false for a placeholder.</param>
-    /// <param name="IsStale">A cached icon past its refresh interval, served while a background refresh runs.</param>
-    public readonly record struct AssetImageResult(byte[] Data, bool IsIcon, bool IsStale);
-
     public class MainnetImageProcessor
     {
         /// <summary>
@@ -79,20 +82,35 @@ namespace AVMTradeReporter.Processors.Image
         /// </summary>
         private static readonly TimeSpan ResolveTimeout = TimeSpan.FromSeconds(90);
 
+        /// <summary>
+        /// How long a request without a usable cached icon waits for the resolution before it's answered with a
+        /// (short-lived) placeholder while the resolution continues in the background.
+        /// </summary>
+        public static readonly TimeSpan MaxResolutionWait = TimeSpan.FromSeconds(5);
+
         /// <summary>Smallest structurally valid PNG (signature + IHDR + IDAT + IEND chunks).</summary>
         private const int MinPngBytes = 67;
+
+        /// <summary>
+        /// Size from which a non-PNG body is still accepted as an icon - the acceptance rule of earlier versions.
+        /// Tinyman's loader only ever checked the image/png content type, never the bytes, so the cache holds icons
+        /// that are really JPEG/WebP bodies; browsers sniff the format and show them fine, and they must not be
+        /// reclassified as misses and replaced by a placeholder.
+        /// </summary>
+        private const int MinLegacyIconBytes = 256;
 
         private static readonly byte[] PngSignature = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
 
         /// <summary>
-        /// A real icon: a PNG (every provider result and cached file is one - Tinyman serves image/png, Pera's logo is
-        /// signature-checked) that isn't one of our placeholders. Deliberately no "plausible size" floor: a flat logo
-        /// can legitimately be a ~150-byte PNG, and rejecting it would replace a real icon with a placeholder.
+        /// A real icon: not one of our placeholders, and either a PNG by signature (no size floor: a flat logo can
+        /// legitimately be a ~150-byte PNG) or at least <see cref="MinLegacyIconBytes"/> (see there). Provider bodies
+        /// are already filtered (Tinyman: image/png content type; Pera: PNG signature), so an error page can't get
+        /// here.
         /// </summary>
         public static bool IsUsableImage(byte[] data) =>
-            data.Length >= MinPngBytes
-            && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature)
-            && !IsPlaceholder(data);
+            !IsPlaceholder(data)
+            && ((data.Length >= MinPngBytes && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+                || data.Length >= MinLegacyIconBytes);
 
         private static bool IsPlaceholder(byte[] data) =>
             data.AsSpan().SequenceEqual(Placeholder) || data.AsSpan().SequenceEqual(MissingIconPlaceholder);
@@ -259,9 +277,19 @@ namespace AVMTradeReporter.Processors.Image
             }
             // The resolution runs on its own token: a client that disconnects stops waiting (and gets the
             // OperationCanceledException), but the lookup completes and its genuine result is cached for the next
-            // request. A client abort can therefore never cause a placeholder write.
-            var data = await resolution.WaitAsync(cancellationToken);
-            return new AssetImageResult(data, IsUsableImage(data), IsStale: false);
+            // request. A client abort can therefore never cause a placeholder write. Wait a few seconds - a healthy
+            // upstream answers well within that, so a missing icon (e.g. the ALGO heal) appears on this very request -
+            // but never let a slow upstream hold the <img> for the whole resolution timeout: answer with a
+            // short-lived placeholder and let the resolution finish in the background.
+            try
+            {
+                var data = await resolution.WaitAsync(MaxResolutionWait, _timeProvider, cancellationToken);
+                return new AssetImageResult(data, IsUsableImage(data), IsStale: false);
+            }
+            catch (TimeoutException)
+            {
+                return new AssetImageResult(cached.Response, cached.IsIcon, IsStale: false);
+            }
         }
 
         /// <summary>
@@ -392,8 +420,9 @@ namespace AVMTradeReporter.Processors.Image
                         return sharedImage;
                     }
                 }
-                // retried hourly: the mainnet deployment may populate the ticker's shared icon at any time
-                miss = asset == null ? MissKind.Unknown : MissKind.Transient;
+                // The mainnet deployment may populate the ticker's shared icon at some point; a daily re-check is
+                // plenty and keeps hundreds of icon-less assets from costing asset lookups every hour.
+                miss = asset == null ? MissKind.Unknown : MissKind.Confirmed;
             }
 
             return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, miss, cancellationToken);

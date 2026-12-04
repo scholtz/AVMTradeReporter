@@ -287,6 +287,39 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task LegacyNonPngCachedIcon_IsStillServedAsAnIcon()
+        {
+            // older versions cached Tinyman bodies served as image/png without checking the bytes (JPEG/WebP)
+            var jpeg = new byte[3000];
+            new Random(30).NextBytes(jpeg);
+            jpeg[0] = 0xFF; jpeg[1] = 0xD8; jpeg[2] = 0xFF;
+            SeedCache(907, jpeg, TimeSpan.FromDays(1));
+            var source = new FakeSource(AssetImageLookup.NoIcon);
+
+            var image = await Processor(source).GetImageAsync(907, CancellationToken.None);
+
+            Assert.That(image.Data, Is.EqualTo(jpeg));
+            Assert.That(image.IsIcon && !image.IsStale, Is.True);
+            Assert.That(source.Calls, Is.Zero);
+        }
+
+        [Test]
+        public async Task SlowUpstream_RequestIsAnsweredWithinTheWaitBound_AndTheIconLandsLater()
+        {
+            var icon = RealIcon(31);
+            var source = new FakeSource(AssetImageLookup.Found(icon), delay: MainnetImageProcessor.MaxResolutionWait + TimeSpan.FromSeconds(1));
+            var processor = Processor(source);
+
+            var first = await processor.GetImageAsync(908, CancellationToken.None);
+            Assert.That(first.Data, Is.EqualTo(MainnetImageProcessor.Placeholder), "a slow upstream must not hold the <img> for the whole resolution");
+            Assert.That(first.IsIcon, Is.False);
+
+            await processor.WhenResolvedAsync(908);
+            Assert.That(await processor.LoadImageAsync(908, CancellationToken.None), Is.EqualTo(icon));
+            Assert.That(source.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
         public async Task FirstProviderFails_SecondProviderIconIsUsed()
         {
             var icon = RealIcon(8);

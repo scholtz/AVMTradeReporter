@@ -34,7 +34,9 @@ namespace AVMTradeReporter.Processors.Image
                 }
                 if (response.Content.Headers.ContentType?.MediaType != "image/png")
                 {
-                    return AssetImageLookup.NoIcon;
+                    // Tinyman answers an unlisted id with its SPA page (200 text/html), not a 404 - like a 404 it says
+                    // nothing about whether the asset exists or has an icon elsewhere.
+                    return AssetImageLookup.NotFound;
                 }
 
                 return AssetImageLookup.Found(await response.Content.ReadAsByteArrayAsync(cancellationToken));

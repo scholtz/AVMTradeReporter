@@ -45,13 +45,24 @@ Two subdirectories:
      is treated the same.
    - asset known but no icon anywhere (**NoIcon**) - `MissingIconPlaceholder` (a different 1x1
      transparent PNG), retried after `ConfirmedMissRetryInterval` (1 day), so thousands of
-     icon-less ASAs don't become hourly provider traffic.
+     icon-less ASAs don't become hourly provider traffic. The same applies off mainnet to a known
+     asset whose ticker has no shared icon yet.
    - no provider knows the id (**NotFound** everywhere) - nothing is persisted, so walking
      random ids can't fill the volume (a stale miss file left by an older version is deleted);
      an in-memory marker (capped, 1 day) stops it being re-resolved on every request. On mainnet
      the asset repository (which persists algod tombstones) is only consulted after a provider
      found an icon.
-   - a provider "found" body that isn't a PNG counts as NoIcon (it will keep sending it).
+   - a provider "found" body that isn't usable counts as NoIcon (it will keep sending it).
+   - Tinyman answers an id it doesn't list with `200 text/html` (its SPA page), not 404; the
+     loader maps that to NotFound. Pera's 404 is the existence verdict.
+
+   `IsUsableImage` = not a placeholder, and a PNG by signature (no size floor) or at least 256
+   bytes (the old acceptance rule: earlier Tinyman downloads were only content-type checked, so
+   the cache holds JPEG/WebP bodies that browsers display fine).
+
+   A request without a usable cached icon waits at most `MaxResolutionWait` (5 s) for the
+   resolution. With a slow upstream it gets a short-lived placeholder and the resolution
+   finishes in the background.
 
    Resolution is single-flight per asset id and runs on its own 90 s timeout (longer than the
    providers' 3 x 20 s worst case), not the request's token: a client that disconnects stops

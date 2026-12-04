@@ -53,8 +53,9 @@ namespace AVMTradeReporter.Processors.Image
                     return AssetImageLookup.NoIcon;
                 }
                 using var imageResponse = await ImageHttpClient.Instance.GetAsync(logoUri, cancellationToken);
-                if (imageResponse.StatusCode == HttpStatusCode.NotFound)
+                if (imageResponse.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.Forbidden)
                 {
+                    // logo object removed (S3/CloudFront answer 403 for a missing key): it won't come back by retrying
                     return AssetImageLookup.NoIcon;
                 }
                 if (!imageResponse.IsSuccessStatusCode)
