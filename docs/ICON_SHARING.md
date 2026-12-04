@@ -51,7 +51,7 @@ Two subdirectories:
      asset whose ticker has no shared icon yet.
    - no provider knows the id (**NotFound** everywhere) - nothing is persisted, so walking
      random ids can't fill the volume (a stale miss file left by an older version is deleted);
-     an in-memory marker (capped, 1 day) stops it being re-resolved on every request. On mainnet
+     an in-memory marker (capped, 1 hour) stops it being re-resolved on every request. On mainnet
      the asset repository (which persists algod tombstones) is only consulted after a provider
      found an icon.
    - a provider "found" body that isn't usable counts as NoIcon (it will keep sending it).
@@ -131,8 +131,9 @@ The refresh is fail-safe in both directions:
   background (single-flight per asset id, so a slow asset never blocks another). The stale
   response gets `Cache-Control: max-age=300` instead of a week, so browsers/CDNs pick up the
   refreshed icon soon.
-- Before writing a placeholder or back-dating an mtime, the processor checks whether another pod on
+- Before writing or deleting a cache file, the processor checks whether another pod on
   the shared volume wrote the file meanwhile.
 - If the refresh finds nothing usable, the stale-but-valid cached icon keeps being served (not the
-  placeholder), and its mtime is moved so the next attempt happens after the miss's retry interval
-  (1 h transient, 1 day confirmed) rather than on every request.
+  placeholder), and an in-memory back-off delays the next attempt by the miss's retry interval
+  (1 h transient, 1 day confirmed) instead of retrying on every request. The mtime is left alone,
+  so the icon keeps being reported stale (short Cache-Control) during the back-off.

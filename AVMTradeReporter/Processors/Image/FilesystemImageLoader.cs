@@ -131,25 +131,5 @@
                 return null;
             }
         }
-
-        /// <summary>
-        /// Moves the file's modification time, which is the cache's only freshness record. Best-effort: a failure
-        /// only means the next request retries the upstream lookup sooner.
-        /// </summary>
-        public void SetLastWriteTimeUtc(string imageName, DateTime lastWriteUtc)
-        {
-            try
-            {
-                var filePath = Path.Combine(_imageDirectory, imageName);
-                if (File.Exists(filePath))
-                {
-                    File.SetLastWriteTimeUtc(filePath, lastWriteUtc);
-                }
-            }
-            catch
-            {
-                // best-effort, see summary
-            }
-        }
     }
 }

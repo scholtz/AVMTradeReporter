@@ -28,6 +28,8 @@ namespace AVMTradeReporter.Processors.Image
     /// retried after <see cref="ConfirmedMissRetryInterval"/>.</item>
     /// <item>an id no provider knows (or an unknown asset on non-mainnet) - nothing is persisted; an in-memory
     /// marker suppresses re-resolving it for <see cref="UnknownIdRetryInterval"/>.</item>
+    /// <item>a failed refresh of a stale icon (or a miss whose cache write failed) backs off in memory, so the icon
+    /// keeps being reported stale (short HTTP cache headers) while the retry waits.</item>
     /// </list>
     /// </summary>
     public class MainnetImageProcessor
@@ -70,10 +72,13 @@ namespace AVMTradeReporter.Processors.Image
         /// <summary>
         /// How long an id no provider knows isn't re-resolved (in-memory only, nothing on disk).
         /// </summary>
-        public static readonly TimeSpan UnknownIdRetryInterval = TimeSpan.FromDays(1);
+        public static readonly TimeSpan UnknownIdRetryInterval = TimeSpan.FromHours(1);
 
-        /// <summary>Cap of the in-memory unknown-id markers; the set is simply reset when it's reached.</summary>
-        private const int MaxUnknownIdMarkers = 100_000;
+        /// <summary>
+        /// Cap of the in-memory retry markers. Well above what the new-id resolve budget can produce within one
+        /// marker lifetime (300/min x 60 min), so a flood of random ids can't reset the markers of real assets.
+        /// </summary>
+        private const int MaxRetryMarkers = 100_000;
 
         /// <summary>
         /// Upper bound of one background resolution, so a hung upstream can't pin an in-flight entry. Longer than the
@@ -139,7 +144,11 @@ namespace AVMTradeReporter.Processors.Image
         private readonly RateLimiter _newIdResolveBudget;
         private readonly RateLimiter _cachedIdRefreshBudget;
 
-        private readonly ConcurrentDictionary<ulong, DateTime> _unknownUntil = new();
+        /// <summary>
+        /// "Don't resolve before" per asset id: unknown ids, unconfirmed failures, and failed refreshes of stale
+        /// icons. In memory (per pod), so a stale icon's mtime is never faked into looking fresh.
+        /// </summary>
+        private readonly ExpiringMarkers _retryNotBefore = new(MaxRetryMarkers);
 
         /// <param name="assetRepository">Asset lookup, used for the unit-name (ticker) cache.</param>
         /// <param name="config">App configuration: network, <see cref="RateLimitConfiguration.AssetImageResolvesPerMinute"/>,
@@ -204,16 +213,12 @@ namespace AVMTradeReporter.Processors.Image
 
         private DateTime UtcNow => _timeProvider.GetUtcNow().UtcDateTime;
 
-        private bool IsMarkedUnknown(ulong assetId) =>
-            _unknownUntil.TryGetValue(assetId, out var until) && until > UtcNow;
+        private bool IsBackedOff(ulong assetId) => _retryNotBefore.IsActive(assetId, UtcNow);
 
-        private void MarkUnknown(ulong assetId, TimeSpan retryIn)
+        private void BackOff(ulong assetId, TimeSpan retryIn)
         {
-            if (_unknownUntil.Count >= MaxUnknownIdMarkers)
-            {
-                _unknownUntil.Clear();
-            }
-            _unknownUntil[assetId] = UtcNow + retryIn;
+            var now = UtcNow;
+            _retryNotBefore.Set(assetId, now + retryIn, now);
         }
 
         private enum CachedKind { None, Icon, TransientMiss, ConfirmedMiss }
@@ -263,9 +268,10 @@ namespace AVMTradeReporter.Processors.Image
             {
                 return new AssetImageResult(cached.Response, cached.IsIcon, IsStale: false);
             }
-            if (cached.Kind == CachedKind.None && IsMarkedUnknown(assetId))
+            if (IsBackedOff(assetId))
             {
-                return new AssetImageResult(Placeholder, IsIcon: false, IsStale: false);
+                // a recent resolution of this id found nothing usable: serve what we have, retry later
+                return new AssetImageResult(cached.Response, cached.IsIcon, IsStale: cached.IsIcon);
             }
 
             var resolution = GetOrStartResolution(assetId);
@@ -455,10 +461,11 @@ namespace AVMTradeReporter.Processors.Image
 
             if (cached.IsIcon)
             {
-                // Refresh found nothing usable. Never let a failed refresh destroy a working icon - keep it, and
-                // push its mtime so the next attempt happens after the retry interval instead of on every request.
+                // Refresh found nothing usable. Never let a failed refresh destroy a working icon - keep it, and back
+                // off in memory so the next attempt happens after the retry interval instead of on every request. The
+                // file's mtime is left alone, so the icon keeps being reported stale (short HTTP cache headers).
                 var retryIn = miss is MissKind.Transient or MissKind.TransientUnconfirmed ? NegativeCacheRetryInterval : ConfirmedMissRetryInterval;
-                byIdLoader.SetLastWriteTimeUtc(fsPath, UtcNow - RefreshInterval + retryIn);
+                BackOff(assetId, retryIn);
                 return cached.Data;
             }
 
@@ -472,23 +479,29 @@ namespace AVMTradeReporter.Processors.Image
                     {
                         byIdLoader.Delete(fsPath);
                     }
-                    MarkUnknown(assetId, UnknownIdRetryInterval);
+                    BackOff(assetId, UnknownIdRetryInterval);
                     return Placeholder;
                 case MissKind.TransientUnconfirmed when cached.Kind == CachedKind.None:
                     // A failed lookup for an id never cached and not known to exist (e.g. a random id while a provider
                     // throttles us): remember it in memory only, so a flood of random ids can't create files that
                     // would later compete with real icons for the refresh budget.
-                    MarkUnknown(assetId, NegativeCacheRetryInterval);
+                    BackOff(assetId, NegativeCacheRetryInterval);
                     return Placeholder;
                 case MissKind.Confirmed:
-                    await byIdLoader.SaveImageAsync(fsPath, MissingIconPlaceholder);
+                    if (!await byIdLoader.SaveImageAsync(fsPath, MissingIconPlaceholder))
+                    {
+                        BackOff(assetId, ConfirmedMissRetryInterval); // volume full/read-only: back off in memory
+                    }
                     return Placeholder;
                 default:
                     if (IsMainnet)
                     {
                         _logger.LogInformation("Icon lookup for asset {AssetId} failed upstream; retrying after {RetryInterval}", assetId, NegativeCacheRetryInterval);
                     }
-                    await byIdLoader.SaveImageAsync(fsPath, Placeholder);
+                    if (!await byIdLoader.SaveImageAsync(fsPath, Placeholder))
+                    {
+                        BackOff(assetId, NegativeCacheRetryInterval); // volume full/read-only: back off in memory
+                    }
                     return Placeholder;
             }
         }

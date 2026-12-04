@@ -459,14 +459,15 @@ Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
   JPEG/WebP bodies cached by older versions).
 - A miss is cached by the providers' typed outcome: Failed → `Placeholder` (1 h), NoIcon →
   `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids) plus an
-  in-memory 1-day marker. A failed lookup where nothing confirmed the asset exists, for an id with
+  in-memory 1-hour marker. A failed lookup where nothing confirmed the asset exists, for an id with
   no cache file, is only remembered in memory (1 h). Separate resolve budgets for new ids vs ids with a cache file.
 - Resolution is single-flight per asset id on its own timeout, never on the request token: a
   disconnecting client stops waiting but can't cause a placeholder write. Any exception persists
   nothing. A process-wide `AssetImageResolvesPerMinute` budget bounds upstream work.
 - On mainnet, don't call `IAssetRepository.GetAssetAsync` before a provider has found an icon:
   it persists a tombstone for every unknown id.
-- A failed refresh of a stale real icon keeps serving it and backs off (mtime bump).
+- A failed refresh of a stale real icon keeps serving it and backs off **in memory**. Never
+  fake the mtime: a backed-off icon must stay "stale" so it keeps the short Cache-Control.
 - Cache writes are temp-file (`.tmp/`, swept at startup) + rename and never throw.
 
 The same incident showed the image endpoint inside the shared anonymous rate-limit bucket. It

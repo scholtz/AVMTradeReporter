@@ -375,6 +375,36 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task BackedOffStaleIcon_IsStillReportedStale_SoItIsNotCachedForAWeek()
+        {
+            SeedCache(911, RealIcon(40), TimeSpan.FromDays(8));
+            var processor = Processor(new FakeSource(AssetImageLookup.Failed));
+
+            await processor.GetImageAsync(911, CancellationToken.None);
+            await processor.WhenResolvedAsync(911);
+            var backedOff = await processor.GetImageAsync(911, CancellationToken.None);
+
+            Assert.That(backedOff.IsIcon, Is.True);
+            Assert.That(backedOff.IsStale, Is.True, "a failed refresh must not make the stale icon look fresh (week-long Cache-Control)");
+        }
+
+        [Test]
+        public void ExpiringMarkers_PruneExpiredEntriesBeforeResettingLiveOnes()
+        {
+            var markers = new ExpiringMarkers(capacity: 3);
+            var now = new DateTime(2026, 12, 4, 12, 0, 0, DateTimeKind.Utc);
+            markers.Set(1, now.AddHours(1), now);    // live
+            markers.Set(2, now.AddSeconds(-1), now); // expired
+            markers.Set(3, now.AddSeconds(-1), now); // expired
+
+            markers.Set(4, now.AddHours(1), now);    // over capacity: prunes 2 and 3, keeps 1
+
+            Assert.That(markers.IsActive(1, now), Is.True, "live markers survive while expired ones can be pruned");
+            Assert.That(markers.IsActive(4, now), Is.True);
+            Assert.That(markers.IsActive(2, now), Is.False);
+        }
+
+        [Test]
         public async Task StaleRealIcon_SuccessfulBackgroundRefreshReplacesIt()
         {
             var oldIcon = RealIcon(10);
