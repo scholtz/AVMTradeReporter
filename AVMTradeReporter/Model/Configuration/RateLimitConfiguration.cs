@@ -1,4 +1,4 @@
-namespace AVMTradeReporter.Model.Configuration
+﻿namespace AVMTradeReporter.Model.Configuration
 {
     /// <summary>
     /// Fixed 1-minute-window budgets of the global rate limiter. Anonymous buckets are partitioned by client IP, so
@@ -15,9 +15,10 @@ namespace AVMTradeReporter.Model.Configuration
         public int AnonymousPerMinute { get; set; } = 300;
 
         /// <summary>
-        /// Requests per minute and Algorand address for callers holding a valid ARC-14 token.
+        /// Requests per minute and Algorand address for callers holding a valid ARC-14 token. Kept above
+        /// <see cref="AnonymousPerMinute"/> so signing requests still buys headroom.
         /// </summary>
-        public int AuthenticatedPerMinute { get; set; } = 300;
+        public int AuthenticatedPerMinute { get; set; } = 600;
 
         /// <summary>
         /// Requests per minute and client IP for <c>/api/asset/image/*</c>. It has its own bucket because a single

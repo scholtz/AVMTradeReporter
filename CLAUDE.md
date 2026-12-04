@@ -455,8 +455,8 @@ placeholder included, for the full 7-day refresh interval.
 
 Rules (`Processors/Image/MainnetImageProcessor.cs`, docs/ICON_SHARING.md):
 - Only a file passing `IsUsableImage` is an icon (trusted 7 days, then stale-while-revalidate):
-  not a placeholder, and either a PNG by signature (no size floor) or >= 256 bytes (legacy
-  JPEG/WebP bodies cached by older versions).
+  not a placeholder, and either a complete PNG (signature + trailing IEND; no size floor) or a
+  non-PNG body >= 256 bytes (legacy JPEG/WebP bodies cached by older versions).
 - A miss is cached by the providers' typed outcome: Failed → `Placeholder` (1 h), NoIcon →
   `MissingIconPlaceholder` (1 day), NotFound everywhere → nothing persisted (random ids) plus an
   in-memory 1-hour marker. A failed lookup where nothing confirmed the asset exists, for an id with

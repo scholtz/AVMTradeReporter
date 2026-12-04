@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 
 namespace AVMTradeReporter.Processors.Image
 {
@@ -23,12 +23,16 @@ namespace AVMTradeReporter.Processors.Image
 
         public void Set(ulong key, DateTime untilUtc, DateTime nowUtc)
         {
-            var added = false;
-            _until.AddOrUpdate(key, _ => { added = true; return untilUtc; }, (_, _) => untilUtc);
-            if (added && Interlocked.Increment(ref _count) > _capacity)
+            if (_until.TryAdd(key, untilUtc))
             {
-                Prune(nowUtc);
+                // counted only on a confirmed insert
+                if (Interlocked.Increment(ref _count) > _capacity)
+                {
+                    Prune(nowUtc);
+                }
+                return;
             }
+            _until[key] = untilUtc;
         }
 
         public void Remove(ulong key)
@@ -51,7 +55,8 @@ namespace AVMTradeReporter.Processors.Image
             if (Volatile.Read(ref _count) > _capacity)
             {
                 _until.Clear();
-                Interlocked.Exchange(ref _count, 0);
+                // recount instead of zeroing, so inserts racing with Clear stay accounted for (rare path)
+                Interlocked.Exchange(ref _count, _until.Count);
             }
         }
     }

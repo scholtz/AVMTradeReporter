@@ -58,7 +58,8 @@ Two subdirectories:
    - Tinyman answers an id it doesn't list with `200 text/html` (its SPA page), not 404; the
      loader maps that to NotFound. Pera's 404 is the existence verdict.
 
-   `IsUsableImage` = not a placeholder, and a PNG by signature (no size floor) or at least 256
+   `IsUsableImage` = not a placeholder, and either a complete PNG (signature + trailing IEND
+   chunk, no size floor; a truncated/partial PNG is a miss) or a non-PNG body of at least 256
    bytes (the old acceptance rule: earlier Tinyman downloads were only content-type checked, so
    the cache holds JPEG/WebP bodies that browsers display fine).
 
@@ -73,7 +74,11 @@ Two subdirectories:
    process-wide budgets bound upstream work: `RateLimit:AssetImageResolvesPerMinute` for ids
    without a cache file and `RateLimit:AssetImageRefreshesPerMinute` for ids with one (default
    300 each), so never-seen random ids can't starve the refresh of real assets. Over budget the
-   request gets the cached icon or a placeholder and nothing is persisted.
+   request gets the cached icon or a placeholder and nothing is persisted. Accepted trade-off:
+   while a client floods random ids, genuinely new assets may show a placeholder for a few
+   minutes (never cached wrong). The processor has no client identity to partition by.
+   Unexpected failures and failed cache writes back off in memory instead of retrying on
+   every request.
 
    2026-12-04 (AVMTradeReporter#47): ALGO (0) and USDC (31566704) showed no icon on production.
    A transient failure (client abort, provider 429/5xx/timeout) had cached the placeholder, and

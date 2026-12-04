@@ -1,4 +1,4 @@
-using AVMTradeReporter.Model.Configuration;
+﻿using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Processors.Image;
 using AVMTradeReporter.Repository;
 using Microsoft.Extensions.Options;
@@ -58,8 +58,12 @@ namespace AVMTradeReporterTests.Image
             var bytes = new byte[length];
             new Random(seed).NextBytes(bytes);
             PngSignature.CopyTo(bytes, 0);
+            IendTrailer.CopyTo(bytes, bytes.Length - IendTrailer.Length);
             return bytes;
         }
+
+        /// <summary>IEND chunk type + CRC, the last 8 bytes of every complete PNG.</summary>
+        private static readonly byte[] IendTrailer = { 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82 };
 
         private MainnetImageProcessor Processor(params IAssetImageSource[] sources) =>
             Processor(new MockAssetRepository(), new AppConfiguration(), sources);
@@ -284,6 +288,46 @@ namespace AVMTradeReporterTests.Image
 
             Assert.That(image, Is.EqualTo(icon));
             Assert.That(File.ReadAllBytes(CacheFile(906)), Is.EqualTo(icon));
+        }
+
+        [Test]
+        public async Task TruncatedCachedPng_IsAMiss_NotAWeekLongIcon()
+        {
+            var truncated = RealIcon(41).AsSpan(0, 1000).ToArray(); // PNG signature, cut off before IEND
+            Assert.That(MainnetImageProcessor.IsUsableImage(truncated), Is.False);
+            SeedCache(912, truncated, TimeSpan.FromHours(2));
+            var icon = RealIcon(42);
+
+            var image = await Processor(new FakeSource(AssetImageLookup.Found(icon))).LoadImageAsync(912, CancellationToken.None);
+
+            Assert.That(image, Is.EqualTo(icon));
+        }
+
+        [Test]
+        public async Task FoundIconThatCannotBeCached_IsNotReDownloadedOnEveryView()
+        {
+            // the cache target is a directory, so every save fails (stands in for a full/read-only volume)
+            Directory.CreateDirectory(CacheFile(913));
+            var source = new FakeSource(AssetImageLookup.Found(RealIcon(43)));
+            var processor = Processor(source);
+
+            await processor.LoadImageAsync(913, CancellationToken.None);
+            await processor.LoadImageAsync(913, CancellationToken.None);
+            await processor.LoadImageAsync(913, CancellationToken.None);
+
+            Assert.That(source.Calls, Is.EqualTo(1));
+        }
+
+        [Test]
+        public async Task UnexpectedResolutionFailure_BacksOff()
+        {
+            var source = new FakeSource((_, _) => throw new InvalidOperationException("dependency down"));
+            var processor = Processor(source);
+
+            await processor.LoadImageAsync(914, CancellationToken.None);
+            await processor.LoadImageAsync(914, CancellationToken.None);
+
+            Assert.That(source.Calls, Is.EqualTo(1));
         }
 
         [Test]

@@ -93,6 +93,12 @@ namespace AVMTradeReporter.Processors.Image
         /// </summary>
         public static readonly TimeSpan MaxResolutionWait = TimeSpan.FromSeconds(5);
 
+        /// <summary>
+        /// Back-off after a found icon couldn't be written to the cache (full/read-only volume), so it isn't
+        /// re-downloaded on every view. Short: the icon shows as a placeholder meanwhile.
+        /// </summary>
+        private static readonly TimeSpan CacheWriteFailureRetryInterval = TimeSpan.FromMinutes(10);
+
         /// <summary>Smallest structurally valid PNG (signature + IHDR + IDAT + IEND chunks).</summary>
         private const int MinPngBytes = 67;
 
@@ -112,10 +118,20 @@ namespace AVMTradeReporter.Processors.Image
         /// are already filtered (Tinyman: image/png content type; Pera: PNG signature), so an error page can't get
         /// here.
         /// </summary>
-        public static bool IsUsableImage(byte[] data) =>
-            !IsPlaceholder(data)
-            && ((data.Length >= MinPngBytes && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
-                || data.Length >= MinLegacyIconBytes);
+        public static bool IsUsableImage(byte[] data)
+        {
+            if (IsPlaceholder(data))
+            {
+                return false;
+            }
+            if (data.Length >= PngSignature.Length && data.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature))
+            {
+                // A PNG must be complete: ends with the IEND chunk (type + 4-byte CRC). Rejects a truncated download
+                // or a partial write left by a killed pod (older versions didn't write atomically).
+                return data.Length >= MinPngBytes && data.AsSpan(data.Length - 8, 4).SequenceEqual("IEND"u8);
+            }
+            return data.Length >= MinLegacyIconBytes;
+        }
 
         private static bool IsPlaceholder(byte[] data) =>
             data.AsSpan().SequenceEqual(Placeholder) || data.AsSpan().SequenceEqual(MissingIconPlaceholder);
@@ -365,7 +381,10 @@ namespace AVMTradeReporter.Processors.Image
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Icon resolution for asset {AssetId} failed; nothing cached", assetId);
+                // e.g. the asset repository throwing during an ES/algod outage: back off instead of hitting the failing
+                // dependency again on the next request
+                _logger.LogWarning(ex, "Icon resolution for asset {AssetId} failed; nothing cached, retrying after {RetryInterval}", assetId, NegativeCacheRetryInterval);
+                BackOff(assetId, NegativeCacheRetryInterval);
                 return cached.Response;
             }
         }
@@ -405,7 +424,12 @@ namespace AVMTradeReporter.Processors.Image
                     var lookup = await source.LoadImageAsync(assetId, cancellationToken);
                     if (lookup.Status == AssetImageLookupStatus.Found && IsUsableImage(lookup.Image))
                     {
-                        await byIdLoader.SaveImageAsync(fsPath, lookup.Image);
+                        if (!await byIdLoader.SaveImageAsync(fsPath, lookup.Image))
+                        {
+                            // volume full/read-only: don't re-download this icon on every view
+                            _logger.LogError("Caching the icon of asset {AssetId} failed (images volume full or read-only?)", assetId);
+                            BackOff(assetId, CacheWriteFailureRetryInterval);
+                        }
                         await ShareByUnitNameAsync(assetId, byUnitNameLoader, lookup.Image, cancellationToken);
                         return lookup.Image;
                     }
@@ -477,6 +501,13 @@ namespace AVMTradeReporter.Processors.Image
                     // version) so it isn't re-resolved on every request. The in-memory marker provides the back-off.
                     if (cached.Kind != CachedKind.None)
                     {
+                        // narrow the race with another pod writing a real icon right now (check-then-act on a shared
+                        // volume can't be fully atomic; worst case an icon is re-resolved on a later request)
+                        var current = await byIdLoader.LoadImageAsync(fsPath, cancellationToken);
+                        if (IsUsableImage(current))
+                        {
+                            return current;
+                        }
                         byIdLoader.Delete(fsPath);
                     }
                     BackOff(assetId, UnknownIdRetryInterval);
