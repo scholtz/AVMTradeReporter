@@ -41,8 +41,10 @@ Two subdirectories:
    A placeholder is a **negative-cache entry**, not an icon. Providers report a typed outcome
    (`AssetImageLookupStatus`: Found / NoIcon / NotFound / Failed), and the miss is cached by kind:
    - any provider **Failed** (429/5xx/timeout) - `Placeholder`, retried after
-     `NegativeCacheRetryInterval` (1 hour). A cached file that fails `IsUsableImage` (not a PNG)
-     is treated the same.
+     `NegativeCacheRetryInterval` (1 hour). A cached file that fails `IsUsableImage` is treated
+     the same. If nothing confirmed the asset exists (no NoIcon; off mainnet, no asset and no
+     tombstone) and the id has no cache file yet, the miss is kept in memory only, so random ids
+     can't create files while a provider throttles us.
    - asset known but no icon anywhere (**NoIcon**) - `MissingIconPlaceholder` (a different 1x1
      transparent PNG), retried after `ConfirmedMissRetryInterval` (1 day), so thousands of
      icon-less ASAs don't become hourly provider traffic. The same applies off mainnet to a known
@@ -122,9 +124,9 @@ eventually propagates here too.
 
 The refresh is fail-safe in both directions:
 
-- A fresh result only replaces the cached file if it passes `IsUsableImage` (a PNG, by signature,
-  that isn't the 1x1 placeholder; no size floor, since flat logos can be ~150-byte PNGs) - a failed
-  HTTP call, a 404, or an error/garbage body never overwrites a working cached icon.
+- A fresh result only replaces the cached file if it passes `IsUsableImage` (see above: a PNG by
+  signature with no size floor, or >= 256 bytes, never a placeholder) - a failed HTTP call, a 404,
+  or an error/garbage body never overwrites a working cached icon.
 - Stale-while-revalidate: a stale real icon is served immediately while the refresh runs in the
   background (single-flight per asset id, so a slow asset never blocks another). The stale
   response gets `Cache-Control: max-age=300` instead of a week, so browsers/CDNs pick up the

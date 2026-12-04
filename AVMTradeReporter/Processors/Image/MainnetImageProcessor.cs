@@ -207,13 +207,13 @@ namespace AVMTradeReporter.Processors.Image
         private bool IsMarkedUnknown(ulong assetId) =>
             _unknownUntil.TryGetValue(assetId, out var until) && until > UtcNow;
 
-        private void MarkUnknown(ulong assetId)
+        private void MarkUnknown(ulong assetId, TimeSpan retryIn)
         {
             if (_unknownUntil.Count >= MaxUnknownIdMarkers)
             {
                 _unknownUntil.Clear();
             }
-            _unknownUntil[assetId] = UtcNow + UnknownIdRetryInterval;
+            _unknownUntil[assetId] = UtcNow + retryIn;
         }
 
         private enum CachedKind { None, Icon, TransientMiss, ConfirmedMiss }
@@ -344,11 +344,12 @@ namespace AVMTradeReporter.Processors.Image
             catch (OperationCanceledException) when (timeout.IsCancellationRequested)
             {
                 // Upstream too slow even for the generous resolution timeout: a transient miss (1 h), so the next
-                // requests don't each wait out another full timeout.
+                // requests don't each wait out another full timeout. Existence wasn't confirmed, so an id without a
+                // cache file is only remembered in memory.
                 _logger.LogWarning("Icon resolution for asset {AssetId} timed out after {Timeout}", assetId, ResolveTimeout);
                 try
                 {
-                    return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, MissKind.Transient, CancellationToken.None);
+                    return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, MissKind.TransientUnconfirmed, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -363,7 +364,12 @@ namespace AVMTradeReporter.Processors.Image
             }
         }
 
-        private enum MissKind { Transient, Confirmed, Unknown }
+        /// <summary>
+        /// <c>Transient</c>: a lookup failed, for an asset known to exist. <c>TransientUnconfirmed</c>: a lookup failed
+        /// and nothing confirmed the asset exists (could be a random id). <c>Confirmed</c>: the asset exists, no icon.
+        /// <c>Unknown</c>: nobody knows the id.
+        /// </summary>
+        private enum MissKind { Transient, TransientUnconfirmed, Confirmed, Unknown }
 
         /// <summary>
         /// Cache miss or expired entry: resolve from the providers (mainnet) or the unit-name cache (non-mainnet).
@@ -401,8 +407,10 @@ namespace AVMTradeReporter.Processors.Image
                     // answering the same), so it's a confirmed miss, not a transient one
                     statuses.Add(lookup.Status == AssetImageLookupStatus.Found ? AssetImageLookupStatus.NoIcon : lookup.Status);
                 }
-                miss = statuses.Contains(AssetImageLookupStatus.Failed) ? MissKind.Transient
-                    : statuses.Contains(AssetImageLookupStatus.NoIcon) ? MissKind.Confirmed
+                var exists = statuses.Contains(AssetImageLookupStatus.NoIcon);
+                miss = statuses.Contains(AssetImageLookupStatus.Failed)
+                    ? (exists ? MissKind.Transient : MissKind.TransientUnconfirmed)
+                    : exists ? MissKind.Confirmed
                     : MissKind.Unknown;
             }
             else
@@ -422,7 +430,11 @@ namespace AVMTradeReporter.Processors.Image
                 }
                 // The mainnet deployment may populate the ticker's shared icon at some point; a daily re-check is
                 // plenty and keeps hundreds of icon-less assets from costing asset lookups every hour.
-                miss = asset == null ? MissKind.Unknown : MissKind.Confirmed;
+                // GetAssetAsync also returns null when the lookup itself failed (algod/ES hiccup); only an on-chain
+                // tombstone means the id really doesn't exist.
+                miss = asset != null ? MissKind.Confirmed
+                    : await _assetRepository.IsDeletedAsync(assetId, cancellationToken) ? MissKind.Unknown
+                    : MissKind.TransientUnconfirmed;
             }
 
             return await RecordMissAsync(assetId, byIdLoader, fsPath, cached, miss, cancellationToken);
@@ -445,7 +457,7 @@ namespace AVMTradeReporter.Processors.Image
             {
                 // Refresh found nothing usable. Never let a failed refresh destroy a working icon - keep it, and
                 // push its mtime so the next attempt happens after the retry interval instead of on every request.
-                var retryIn = miss == MissKind.Transient ? NegativeCacheRetryInterval : ConfirmedMissRetryInterval;
+                var retryIn = miss is MissKind.Transient or MissKind.TransientUnconfirmed ? NegativeCacheRetryInterval : ConfirmedMissRetryInterval;
                 byIdLoader.SetLastWriteTimeUtc(fsPath, UtcNow - RefreshInterval + retryIn);
                 return cached.Data;
             }
@@ -460,7 +472,13 @@ namespace AVMTradeReporter.Processors.Image
                     {
                         byIdLoader.Delete(fsPath);
                     }
-                    MarkUnknown(assetId);
+                    MarkUnknown(assetId, UnknownIdRetryInterval);
+                    return Placeholder;
+                case MissKind.TransientUnconfirmed when cached.Kind == CachedKind.None:
+                    // A failed lookup for an id never cached and not known to exist (e.g. a random id while a provider
+                    // throttles us): remember it in memory only, so a flood of random ids can't create files that
+                    // would later compete with real icons for the refresh budget.
+                    MarkUnknown(assetId, NegativeCacheRetryInterval);
                     return Placeholder;
                 case MissKind.Confirmed:
                     await byIdLoader.SaveImageAsync(fsPath, MissingIconPlaceholder);
@@ -486,8 +504,9 @@ namespace AVMTradeReporter.Processors.Image
                 var asset = await _assetRepository.GetAssetAsync(assetId, cancellationToken);
                 await SaveSharedUnitNameIfAbsentAsync(byUnitNameLoader, NormalizeUnitName(asset?.Params?.UnitName), image, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
+                // includes a dependency's own timeout (TaskCanceledException) - only the resolution's token aborts
                 _logger.LogWarning(ex, "Sharing the icon of asset {AssetId} by unit name failed", assetId);
             }
         }

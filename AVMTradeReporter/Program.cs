@@ -318,7 +318,7 @@ namespace AVMTradeReporter
                 {
                     // sampled log line with the resolved client IP (see RateLimitRejectionLog / docs/CLIENT_IP.md)
                     rateLimitRejectionLog.Record(context.HttpContext,
-                        context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AVMTradeReporter.RateLimit"));
+                        () => context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("AVMTradeReporter.RateLimit"));
                     context.HttpContext.Response.Headers.RetryAfter = "60";
                     context.HttpContext.Response.ContentType = "application/json";
                     await context.HttpContext.Response.WriteAsync(

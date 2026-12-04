@@ -1,4 +1,4 @@
-namespace AVMTradeReporter.Middleware
+﻿namespace AVMTradeReporter.Middleware
 {
     /// <summary>
     /// Logs rate-limit rejections with the resolved client IP and the forwarded-for chain the proxy sent, so it is
@@ -37,17 +37,23 @@ namespace AVMTradeReporter.Middleware
             return false;
         }
 
-        public void Record(HttpContext httpContext, ILogger logger)
+        /// <param name="httpContext">The rejected request.</param>
+        /// <param name="loggerFactory">Only invoked when this rejection is actually logged.</param>
+        public void Record(HttpContext httpContext, Func<ILogger> loggerFactory)
         {
             if (!ShouldLog(out var suppressed))
             {
                 return;
             }
-            logger.LogWarning(
-                "Rate limit exceeded for {Path} from {ClientIp} (X-Original-For: {OriginalFor}); {Suppressed} more rejections since the last report",
+            // After UseForwardedHeaders: RemoteIpAddress is the client address taken from X-Forwarded-For,
+            // X-Original-For holds the connection's own peer (the ingress-nginx pod), and X-Forwarded-For keeps any
+            // entries beyond ForwardLimit (e.g. a client-supplied value nginx appended to).
+            loggerFactory().LogWarning(
+                "Rate limit exceeded for {Path} from {ClientIp} (proxy peer: {ProxyPeer}, unconsumed X-Forwarded-For: {ForwardedFor}); {Suppressed} more rejections since the last report",
                 httpContext.Request.Path.Value,
                 ApiRateLimitPartitioner.ClientIp(httpContext),
                 httpContext.Request.Headers["X-Original-For"].ToString(),
+                httpContext.Request.Headers["X-Forwarded-For"].ToString(),
                 suppressed);
         }
     }

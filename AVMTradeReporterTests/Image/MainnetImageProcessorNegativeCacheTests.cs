@@ -320,6 +320,32 @@ namespace AVMTradeReporterTests.Image
         }
 
         [Test]
+        public async Task ThrottledProviderAndUnconfirmedNewId_PersistsNothing_AndBacksOffInMemory()
+        {
+            // Tinyman throttles us (Failed) and Pera doesn't know the id (NotFound): could be a random id
+            var tinyman = new FakeSource(AssetImageLookup.Failed);
+            var pera = new FakeSource(AssetImageLookup.NotFound);
+            var processor = Processor(tinyman, pera);
+
+            await processor.LoadImageAsync(909, CancellationToken.None);
+            await processor.LoadImageAsync(909, CancellationToken.None);
+
+            Assert.That(File.Exists(CacheFile(909)), Is.False, "random ids must not create files while a provider throttles us");
+            Assert.That(tinyman.Calls, Is.EqualTo(1), "the failed lookup is remembered in memory for the retry interval");
+        }
+
+        [Test]
+        public async Task ThrottledProviderForAPreviouslyCachedId_StillPersistsTheTransientMiss()
+        {
+            SeedCache(910, MainnetImageProcessor.Placeholder, TimeSpan.FromHours(2));
+            var processor = Processor(new FakeSource(AssetImageLookup.Failed), new FakeSource(AssetImageLookup.NotFound));
+
+            await processor.LoadImageAsync(910, CancellationToken.None);
+
+            Assert.That(File.GetLastWriteTimeUtc(CacheFile(910)), Is.GreaterThan(DateTime.UtcNow.AddMinutes(-1)), "the 1 h retry clock restarts on disk");
+        }
+
+        [Test]
         public async Task FirstProviderFails_SecondProviderIconIsUsed()
         {
             var icon = RealIcon(8);

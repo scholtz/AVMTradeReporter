@@ -58,5 +58,8 @@ curl https://api.algorand.scan.biatec.io/api/diagnostics/client-ip
 Run it from two different networks (e.g. office and phone hotspot). If each shows its own public IP, per-client
 buckets work. If both show the same private/LB address, the client IP is still lost.
 
-Requests rejected with `429` are logged as `Rate limit exceeded for {Path} from {ClientIp} (X-Original-For: ...)`
-under the `AVMTradeReporter.RateLimit` category. A single IP across all rejections is the same symptom.
+Requests rejected with `429` are logged (sampled: at most one line per 10 s, with a count of the suppressed ones) as
+`Rate limit exceeded for {Path} from {ClientIp} (proxy peer: ..., unconsumed X-Forwarded-For: ...)` under the
+`AVMTradeReporter.RateLimit` category. `ClientIp` is the address the buckets use. `proxy peer` is the ingress-nginx
+pod and is expected to be private. If `ClientIp` is the same private/LB address for every rejection, the client IP
+is lost.
