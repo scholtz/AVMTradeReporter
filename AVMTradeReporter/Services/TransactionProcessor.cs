@@ -18,9 +18,13 @@ namespace AVMTradeReporter.Services
         public Dictionary<string, ISwapProcessor> swapProcessors = new Dictionary<string, ISwapProcessor>();
         public Dictionary<string, ILiquidityProcessor> liquidityProcessors = new Dictionary<string, ILiquidityProcessor>();
 
-        public TransactionProcessor(ILogger<TransactionProcessor> logger)
+        // optional: the known pools an event is checked against (IsEventOfItsPool); absent in tools and tests that only parse
+        private readonly Repository.IPoolRepository? _poolRepository;
+
+        public TransactionProcessor(ILogger<TransactionProcessor> logger, Repository.IPoolRepository? poolRepository = null)
         {
             _logger = logger;
+            _poolRepository = poolRepository;
             // Initialize swap processors
             var pactSwap = new PactSwapProcessor(_logger);
             swapProcessors.Add(pactSwap.AppArg.ToLower(), pactSwap);
@@ -123,17 +127,26 @@ namespace AVMTradeReporter.Services
         }
 
         /// <summary>
-        /// False for an "event" that names a pool address which cannot be the escrow of the called application
-        /// (<see cref="Processors.Pool.PoolAddressValidator"/>). The processors are selected by the first application
-        /// argument and several take the pool address from the receiver of the deposit, so
-        /// [pay -> a real pool][call of any application with a swap selector] would otherwise be indexed, broadcast and
-        /// charted as a trade of that real pool. Such an event is dropped before it is registered anywhere.
-        /// This proves Biatec and Pact events only (the address must be the application's). A Tiny pool is a logic
-        /// signature account: only the format of its address can be checked here, see issue #52.
+        /// False for an "event" that is not an event of the pool it names; it is dropped before it is registered anywhere -
+        /// not priced, indexed, broadcast or charted, neither as a confirmed event (indexer) nor as a preview (gossip).
+        /// The processors are selected by the first application argument and several take the pool address from the
+        /// receiver of the deposit, so [pay -> a real pool][call of any application with a swap selector] would otherwise
+        /// become a trade of that real pool. Two checks (<see cref="Processors.Pool.PoolAddressValidator"/>):
+        /// <list type="bullet">
+        /// <item>the address cannot be the escrow of the called application - proves Biatec and Pact events, whose pool
+        /// is the application; a Tiny pool is a logic signature account, only its address format can be checked;</item>
+        /// <item>the address is that of a known, consistent pool of another application - a cache lookup, no round
+        /// trip; this is what settles a forged Tiny event at a real pool (issue #52 for the rest).</item>
+        /// </list>
         /// </summary>
         private bool IsEventOfItsPool(DEXProtocol protocol, string? poolAddress, ulong poolAppId, string topTxId)
         {
             var violation = Processors.Pool.PoolAddressValidator.GetViolation(protocol, poolAddress, poolAppId);
+            if (violation == null && _poolRepository != null
+                && Processors.Pool.PoolAddressValidator.IsForeignEventForKnownPool(_poolRepository.GetCachedPool(poolAddress!), protocol, poolAddress, poolAppId))
+            {
+                violation = "it names the address of a pool of another application";
+            }
             if (violation == null) return true;
             // debug: anyone can produce these at will, they must not cost a log line per transaction while catching up
             _logger.LogDebug("Ignoring {protocol} event of application {poolAppId} in {topTxId}: {violation}", protocol, poolAppId, topTxId, violation);

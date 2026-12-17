@@ -551,32 +551,33 @@ each opened a new hole and were taken out again:
   liquidity processors are selected by the first application argument and several take the
   pool address from the receiver of the deposit, so `[pay -> real pool][call of my own app
   with a swap selector]` yields a "trade" of a foreign application at a real pool's address.
-  Three checks, from cheap to informed:
-  - `TransactionProcessor.IsEventOfItsPool`: a Biatec / Pact event whose address is not the
-    called application's is dropped (for Tiny only the format can be checked);
-  - `TradeReporterBackgroundService.IsForeignEvent`: an event at the address of a known,
-    consistent pool of another application is dropped before it is priced, indexed,
-    broadcast or charted (a cache lookup, no round trip);
-  - `PoolRepository.AcceptEventForPool`: no event is ever applied to a pool of another
-    application.
+  `TransactionProcessor.IsEventOfItsPool` drops such an event before it is registered -
+  for the indexer and for the gossip previews alike, so it is never priced, indexed,
+  broadcast or charted: a Biatec / Pact event whose address is not the called application's
+  (for Tiny only the format can be checked), and any event at the address of a known,
+  consistent pool of another application (a cache lookup, no round trip - this is what
+  settles a forged Tiny event at a real pool). Behind it, `PoolRepository.AcceptEventForPool`
+  never applies an event to a pool of another application.
   Checked against 9 000 mainnet trades and 3 000 liquidity events: the event's application
   id always equals the pool's.
 - **A start removes loaded records that cannot be a pool**
   (`PoolRepository.PurgeInvalidPoolsAsync`: cache, Redis, Elasticsearch), before volumes and
   aggregated pairs are derived: a key that is not an address at all, and a record of an
-  application protocol under a valid address that is not the application's *when that
-  application's pool is stored under its own address too*. The latter holds the state of
-  that other application - a second copy of it - whatever the address is; if the address is
-  a real Tiny pool, its next event registers it properly. Any other record under a valid
-  address is only logged: the protocol label of a stored pool is not evidence (a real Tiny
-  pool may carry the label Pact - its application id is then the Tiny validator, which is no
-  pool, and the refresh relabels it). No event rewrites or evicts such a record. The stores
-  are cleaned in batches of 500: the start waits for this.
+  application protocol under a valid address that is not the application's. The latter holds
+  the state of that application under a foreign address - a copy of its pool; no event is
+  applied to it and no processor refreshes it, so it would keep stale reserves in a pair for
+  good. If the address is a real Tiny pool, its next event registers it properly. One
+  exception: the application id is a Tiny validator (the id the pools labelled Tiny share) -
+  that is a real Tiny pool with the wrong label (the label of a stored pool is not evidence),
+  kept and corrected by its events and the refresh. No event rewrites or evicts a record.
+  The stores are cleaned in batches of 500: the start waits for this.
 - **Never build a store command from a stored key without thinking what else it can name.**
   The purge deletes from Elasticsearch with a delete-by-query on `ids`: the client leaves
   the document id `..` unescaped, and `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole
   index. In Redis a record is `{prefix}{key}` and the list of keys is the set
-  `{prefix}index`: the key `index` is that set, and it is never deleted.
+  `{prefix}index`: the key `index` is that set, and the purge never deletes it. (A record
+  stored under `index` had replaced the set by a string; `LoadPoolsFromRedis` removes an
+  index that is no set and the loaded pools are written again.)
 - Not covered: a look-alike contract. A Tiny pool's application is not checked against the
   Tinyman validators (issue #52); only the scam rating stands against those.
 

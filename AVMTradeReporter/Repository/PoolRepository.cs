@@ -44,6 +44,9 @@ namespace AVMTradeReporter.Repository
         private DateTimeOffset _lastLoadAttempt = DateTimeOffset.MinValue;
         private static readonly TimeSpan FailedLoadRetryInterval = TimeSpan.FromSeconds(60);
 
+        // Set when the Redis set that lists the pools had to be removed: the loaded pools are written to Redis again
+        private bool _redisIndexNeedsRebuild;
+
         // Keys the loaders read from Redis / Elasticsearch and that PurgeInvalidPoolsAsync has not checked yet
         private readonly ConcurrentQueue<string> _keysLoadedFromStores = new();
 
@@ -106,8 +109,9 @@ namespace AVMTradeReporter.Repository
                 await PurgeInvalidPoolsAsync(cancellationToken);
 
                 // Save to Redis for future starts
-                if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
+                if ((elasticLoadCount > 0 || _redisIndexNeedsRebuild) && _redisDatabase != null && _appConfig.Redis.Enabled)
                 {
+                    _redisIndexNeedsRebuild = false;
                     await SaveAllPoolsToRedis(cancellationToken);
                     _logger.LogInformation("Saved {count} pools to Redis", _poolsCache.Count);
                 }
@@ -139,8 +143,12 @@ namespace AVMTradeReporter.Repository
         /// Removes loaded pool records that cannot be a pool from the cache and from both stores:
         /// <list type="bullet">
         /// <item>a record whose key is not an address at all (<see cref="PoolAddressValidator.IsValidAddress"/>);</item>
-        /// <item>a record of an application protocol under a valid address that is not the application's, when the pool
-        /// of that application is loaded under its own address too - a second copy of that pool.</item>
+        /// <item>a record of an application protocol (Biatec, Pact) under a valid address that is not the application's:
+        /// it holds the state of that application under a foreign address - a copy of that application's pool. No event
+        /// is ever applied to such a record and no processor refreshes it, so keeping it would keep stale reserves in a
+        /// pair for good. If the address is a real pool (a Tiny pool), its next event registers it properly.
+        /// Exception: the application is a Tiny validator (the application id of the pools labelled Tiny) - then the
+        /// record is a real Tiny pool carrying the wrong label, which the events and the periodic refresh correct.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -149,10 +157,6 @@ namespace AVMTradeReporter.Repository
         /// after the next one. A store that cannot be reached is logged and never fails the start: the records are out of
         /// this pod's cache either way.
         ///
-        /// A record under a valid address that does not match its application is otherwise kept and only reported: the
-        /// protocol label of a stored pool is not evidence (a real Tiny pool can carry the label Pact, its application id
-        /// is then the Tiny validator, which is no pool), and the periodic refresh relabels such a record.
-        ///
         /// The stores are cleaned in batches - the number of records is whatever was written through the endpoint, and
         /// the start waits for this. The Elasticsearch delete is a delete-by-query on the document ids, never
         /// DELETE /pools/_doc/{id}: a key is arbitrary text, and the id ".." in a path makes that request DELETE /pools/ -
@@ -160,6 +164,8 @@ namespace AVMTradeReporter.Repository
         /// </summary>
         private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
         {
+            // the application of a Tiny pool is the Tiny validator - an id many pools share, and no pool itself
+            var tinyValidatorIds = _poolsCache.Values.Where(p => p.Protocol == DEXProtocol.Tiny && p.PoolAppId != 0).Select(p => p.PoolAppId).ToHashSet();
             var removed = new List<string>();
             while (_keysLoadedFromStores.TryDequeue(out var key))
             {
@@ -172,15 +178,14 @@ namespace AVMTradeReporter.Repository
                 else if (PoolAddressValidator.GetViolation(pool) is string suspicion)
                 {
                     // a valid address, an application protocol, and not the address of the application
-                    var own = Algorand.Address.ForApplication(pool.PoolAppId).EncodeAsString();
-                    if (_poolsCache.TryGetValue(own, out var real) && real.PoolAppId == pool.PoolAppId)
+                    if (tinyValidatorIds.Contains(pool.PoolAppId))
                     {
-                        reason = $"application {pool.PoolAppId} is stored under its own address too";
+                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: the application is a Tiny validator",
+                            key, pool.PoolAppId, pool.Protocol, suspicion);
                     }
                     else
                     {
-                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}",
-                            key, pool.PoolAppId, pool.Protocol, suspicion);
+                        reason = $"it holds the state of application {pool.PoolAppId} under an address that is not that application's";
                     }
                 }
                 if (reason == null) continue;
@@ -319,6 +324,18 @@ namespace AVMTradeReporter.Repository
             {
                 var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
                 int loadedCount = 0;
+
+                // A record is stored as the string {prefix}{address}; the set {prefix}index lists the addresses. A record
+                // with the key "index" (written through the old reload endpoint, issue #50) therefore replaced the set by
+                // a string: every command on the set fails from then on. Such a key is no pool list - it is removed, the
+                // records are found by the key scan below, and the set is written again after the load.
+                var indexType = await _redisDatabase.KeyTypeAsync(indexKey);
+                if (indexType != RedisType.None && indexType != RedisType.Set)
+                {
+                    _logger.LogWarning("The Redis pool index {indexKey} is a {type}, not a set: removing it, it is rebuilt from the loaded pools", indexKey, indexType);
+                    await _redisDatabase.KeyDeleteAsync(indexKey);
+                    _redisIndexNeedsRebuild = true;
+                }
 
                 // Prefer index set if present for efficiency
                 if (await _redisDatabase.KeyExistsAsync(indexKey))
