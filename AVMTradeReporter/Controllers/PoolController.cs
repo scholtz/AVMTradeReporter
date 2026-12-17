@@ -84,10 +84,10 @@ namespace AVMTradeReporter.Controllers
         /// Refresh a pool the indexer already knows from its on-chain state.
         /// </summary>
         /// <remarks>
-        /// An address that cannot be the escrow of the application is a 400: for Biatec and Pact pools it must be the
-        /// application address. Such a pool is read from chain even when it is not cached yet. A Tiny pool's address
-        /// cannot be derived from an application id, so only a Tiny pool the indexer already knows, with the application
-        /// id it is stored with, is refreshed (404 otherwise). A protocol that cannot be the known pool's is a 400.
+        /// The call never creates a pool: pools are registered by the indexer from chain events only. The address and the
+        /// application id must be those of a known pool, otherwise the answer is 404. An address that cannot be the escrow
+        /// of the application (for Biatec and Pact pools the application address) or a protocol that cannot be the known
+        /// pool's is a 400.
         /// </remarks>
         /// <param name="protocol">Protocol whose pool processor reads the pool (Pact, Tiny, Biatec)</param>
         /// <param name="poolId">Application id of the pool</param>
@@ -120,29 +120,18 @@ namespace AVMTradeReporter.Controllers
                 {
                     return BadRequest(new { error = "Invalid pool: " + violation });
                 }
+                // A refresh of a known pool only. Registering a pool is the indexer's job: an anonymous call that makes
+                // the API read and store whatever application it names would let anyone add a look-alike contract to a
+                // pair without even a transaction. With the application id of the cached pool, so that one pool's record
+                // can never be filled with the state of another application.
                 var known = _poolRepository.GetCachedPool(poolAddress);
-                if (known == null)
+                if (known == null || known.PoolAppId != poolId)
                 {
-                    // An application pool is proven by the check above (the address IS the application's), so reading it
-                    // from chain cannot store anything under a made up key - and a real pool may be missing from this
-                    // pod's cache. Nothing proves a Tiny address: only known Tiny pools are refreshed.
-                    if (!PoolAddressValidator.IsApplicationEscrowProtocol(protocol))
-                    {
-                        return NotFound(new { error = "Pool not found" });
-                    }
+                    return NotFound(new { error = "Pool not found" });
                 }
-                else
+                if (!MayReloadAs(known, protocol))
                 {
-                    // with the application id of the cached pool, so that one pool's record can never be filled with the
-                    // state of another application
-                    if (known.PoolAppId != poolId)
-                    {
-                        return NotFound(new { error = "Pool not found" });
-                    }
-                    if (!MayReloadAs(known, protocol))
-                    {
-                        return BadRequest(new { error = "The pool is not a pool of the given protocol" });
-                    }
+                    return BadRequest(new { error = "The pool is not a pool of the given protocol" });
                 }
                 var processor = _poolRepository.GetPoolProcessor(protocol);
                 if (processor == null)

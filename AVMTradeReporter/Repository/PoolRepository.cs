@@ -702,54 +702,14 @@ namespace AVMTradeReporter.Repository
         /// Whether a trade / liquidity event may be applied to the pool cached under its address
         /// (<see cref="PoolAddressValidator.GetEventViolation"/>): an "event" of another application that only names this
         /// pool's address must not touch the pool. False = skip the event.
-        ///
-        /// One case is the stored record's fault, not the event's: the record itself cannot be the pool its label says
-        /// (an application protocol at an address that is not the application's - written through the old reload endpoint
-        /// with a real Tiny pool's address, issue #50) while the event is consistent on its own. Skipping would freeze the
-        /// real pool for good - nothing else corrects a stored application id. Such a record is taken out of the cache
-        /// (<paramref name="displaced"/>) and <paramref name="pool"/> set to null: the caller then registers the pool from
-        /// chain like a new one. The event being "consistent" proves little (for Tiny only the address format), so the
-        /// record is only given up for a pool that was really read from chain: when that read fails - a forged event, an
-        /// algod hiccup - the caller puts the record back (<see cref="RestoreDisplacedPool"/>). A wrong record is still
-        /// listed and refreshed; a missing one is not.
         /// </summary>
-        private bool AcceptEventForPool(ref Pool? pool, DEXProtocol eventProtocol, string eventPoolAddress, ulong eventPoolAppId, string? txId, out Pool? displaced)
+        private bool AcceptEventForPool(Pool pool, DEXProtocol eventProtocol, string eventPoolAddress, ulong eventPoolAppId, string? txId)
         {
-            displaced = null;
-            if (pool == null) return true;
             var violation = PoolAddressValidator.GetEventViolation(pool, eventProtocol, eventPoolAddress, eventPoolAppId);
             if (violation == null) return true;
-
-            if (PoolAddressValidator.GetViolation(pool) != null && PoolAddressValidator.GetViolation(eventProtocol, eventPoolAddress, eventPoolAppId) == null)
-            {
-                _logger.LogInformation("Stored pool {poolAddress} (application {poolAppId}, {protocol}) cannot be that pool: reading the pool of event {txId} (application {eventAppId}, {eventProtocol}) from chain to replace it",
-                    pool.PoolAddress, pool.PoolAppId, pool.Protocol, txId, eventPoolAppId, eventProtocol);
-                // out of the cache while the processor reads: it would otherwise update this record instead of creating one
-                _poolsCache.TryRemove(new KeyValuePair<string, Pool>(pool.PoolAddress, pool));
-                displaced = pool;
-                pool = null;
-                return true;
-            }
-
             // debug: anyone can produce these at will, one per transaction
             _logger.LogDebug("Skipping pool update from event {txId} for pool {poolAddress}: {violation}", txId, eventPoolAddress, violation);
             return false;
-        }
-
-        /// <summary>A displaced record (<see cref="AcceptEventForPool"/>) is only given up for a pool a processor read from chain.</summary>
-        private static void EnsureReplacementWasReadFromChain(Pool? displaced, Pool replacement)
-        {
-            if (displaced != null && string.IsNullOrEmpty(replacement.ApprovalProgramHash))
-            {
-                throw new InvalidOperationException($"the pool of the event at {displaced.PoolAddress} could not be read from chain, the stored record is kept");
-            }
-        }
-
-        private void RestoreDisplacedPool(Pool displaced)
-        {
-            _poolsCache[displaced.PoolAddress] = displaced;
-            _logger.LogWarning("Stored pool {poolAddress} (application {poolAppId}, {protocol}) is kept: the pool of the event could not be read from chain",
-                displaced.PoolAddress, displaced.PoolAppId, displaced.Protocol);
         }
 
         public async Task UpdatePoolFromTrade(Trade trade, CancellationToken cancellationToken)
@@ -767,8 +727,7 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(trade.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
-                Pool? displaced = null;
-                if (existingPool != null && !AcceptEventForPool(ref existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId, trade.TxId, out displaced))
+                if (existingPool != null && !AcceptEventForPool(existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId, trade.TxId))
                 {
                     return;
                 }
@@ -776,26 +735,16 @@ namespace AVMTradeReporter.Repository
                 // If pool doesn't exist, create a new one from trade data
                 if (existingPool == null)
                 {
-                    Pool newPool;
-                    try
-                    {
-                        newPool = await CreatePoolFromTrade(trade);
+                    var newPool = await CreatePoolFromTrade(trade);
 
-                        // Check if we need to load full pool data using pool processor
-                        if (string.IsNullOrEmpty(newPool.ApprovalProgramHash))
-                        {
-                            var enrichedPool = await TryEnrichPoolWithProcessor(newPool, cancellationToken);
-                            if (enrichedPool != null)
-                            {
-                                newPool = enrichedPool;
-                            }
-                        }
-                        EnsureReplacementWasReadFromChain(displaced, newPool);
-                    }
-                    catch when (displaced != null)
+                    // Check if we need to load full pool data using pool processor
+                    if (string.IsNullOrEmpty(newPool.ApprovalProgramHash))
                     {
-                        RestoreDisplacedPool(displaced);
-                        throw;
+                        var enrichedPool = await TryEnrichPoolWithProcessor(newPool, cancellationToken);
+                        if (enrichedPool != null)
+                        {
+                            newPool = enrichedPool;
+                        }
                     }
 
                     await StorePoolAsync(newPool, true, cancellationToken);
@@ -882,8 +831,7 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(liquidity.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
-                Pool? displaced = null;
-                if (existingPool != null && !AcceptEventForPool(ref existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId, liquidity.TxId, out displaced))
+                if (existingPool != null && !AcceptEventForPool(existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId, liquidity.TxId))
                 {
                     return;
                 }
@@ -891,26 +839,16 @@ namespace AVMTradeReporter.Repository
                 // If pool doesn't exist, create a new one from liquidity data
                 if (existingPool == null)
                 {
-                    Pool newPool;
-                    try
-                    {
-                        newPool = await CreatePoolFromLiquidity(liquidity);
+                    var newPool = await CreatePoolFromLiquidity(liquidity);
 
-                        // Check if we need to load full pool data using pool processor
-                        if (string.IsNullOrEmpty(newPool.ApprovalProgramHash))
-                        {
-                            var enrichedPool = await TryEnrichPoolWithProcessor(newPool, cancellationToken);
-                            if (enrichedPool != null)
-                            {
-                                newPool = enrichedPool;
-                            }
-                        }
-                        EnsureReplacementWasReadFromChain(displaced, newPool);
-                    }
-                    catch when (displaced != null)
+                    // Check if we need to load full pool data using pool processor
+                    if (string.IsNullOrEmpty(newPool.ApprovalProgramHash))
                     {
-                        RestoreDisplacedPool(displaced);
-                        throw;
+                        var enrichedPool = await TryEnrichPoolWithProcessor(newPool, cancellationToken);
+                        if (enrichedPool != null)
+                        {
+                            newPool = enrichedPool;
+                        }
                     }
 
                     await StorePoolAsync(newPool, true, cancellationToken);

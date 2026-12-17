@@ -352,14 +352,29 @@ namespace AVMTradeReporter.Services
 
 
 
+        /// <summary>
+        /// An event that names the address of a known pool but is of another application is not an event of that pool
+        /// (<see cref="Processors.Pool.PoolAddressValidator.IsForeignEventForKnownPool"/>): it is dropped here, before it is priced,
+        /// indexed, broadcast or charted. A cache lookup, no round trip.
+        /// </summary>
+        private bool IsForeignEvent(DEXProtocol protocol, string poolAddress, ulong poolAppId, string? txId)
+        {
+            if (string.IsNullOrEmpty(poolAddress)) return false;
+            if (!Processors.Pool.PoolAddressValidator.IsForeignEventForKnownPool(_poolRepository.GetCachedPool(poolAddress), protocol, poolAddress, poolAppId)) return false;
+            _logger.LogDebug("Ignoring {protocol} event {txId} of application {poolAppId}: it names the address of a pool of another application", protocol, txId, poolAppId);
+            return true;
+        }
+
         private async Task RegisterTrade(Trade trade, CancellationToken cancellationToken)
         {
+            if (IsForeignEvent(trade.Protocol, trade.PoolAddress, trade.PoolAppId, trade.TxId)) return;
             await PopulateTradeUsdAsync(trade, cancellationToken);
             _pending.Add(trade);
         }
 
         public async Task RegisterLiquidity(Liquidity liquidityUpdate, CancellationToken cancellationToken)
         {
+            if (IsForeignEvent(liquidityUpdate.Protocol, liquidityUpdate.PoolAddress, liquidityUpdate.PoolAppId, liquidityUpdate.TxId)) return;
             await PopulateLiquidityUsdAsync(liquidityUpdate, cancellationToken);
             _pending.Add(liquidityUpdate);
         }

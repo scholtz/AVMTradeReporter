@@ -76,6 +76,21 @@ namespace AVMTradeReporter.Processors.Pool
         }
 
         /// <summary>
+        /// True when an event names the address of a known pool but is of another application: such an event is not a
+        /// trade / liquidity change of that pool and is not indexed, broadcast or charted as one
+        /// ([pay -> a real pool][call of an own application with a swap selector]).
+        ///
+        /// Only when the stored record is itself consistent. A record that cannot be the pool its label says (an
+        /// application protocol at an address that is not the application's) proves nothing about the events at its
+        /// address - they are still indexed; only the record is not updated from them (<see cref="GetEventViolation"/>).
+        /// </summary>
+        public static bool IsForeignEventForKnownPool(AVMTradeReporter.Models.Data.Pool? knownPool, DEXProtocol eventProtocol, string? eventPoolAddress, ulong eventPoolAppId)
+        {
+            if (knownPool == null || GetViolation(knownPool) != null) return false;
+            return GetEventViolation(knownPool, eventProtocol, eventPoolAddress, eventPoolAppId) != null;
+        }
+
+        /// <summary>
         /// A stored key for a log line: the key of an invalid record is arbitrary caller input, so control characters are
         /// replaced (no forged log lines) and the length is capped.
         /// </summary>

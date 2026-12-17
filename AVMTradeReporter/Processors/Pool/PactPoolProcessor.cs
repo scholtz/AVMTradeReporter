@@ -47,14 +47,6 @@ namespace AVMTradeReporter.Processors.Pool
             {
                 return await LoadPoolCoreAsync(address, appId);
             }
-            catch when (_poolRepository.GetCachedPool(address) == null)
-            {
-                // Not a pool we hold (an id that is no Pact pool, e.g. from the reload endpoint - its address check passes
-                // for any id): do not keep a lock per id anybody ever asked for. Removing this exact entry is safe: the
-                // lock only orders the loads of a pool that exists, and a waiter still holds its reference.
-                _loadLocks.TryRemove(new KeyValuePair<ulong, SemaphoreSlim>(appId, loadLock));
-                throw;
-            }
             finally
             {
                 loadLock.Release();
