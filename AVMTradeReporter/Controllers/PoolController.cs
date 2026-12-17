@@ -86,7 +86,8 @@ namespace AVMTradeReporter.Controllers
         /// <remarks>
         /// The call never creates a pool: pools are registered by the indexer from chain events only. The address and the
         /// application id must be those of a known pool, otherwise the answer is 404; an address that cannot be the escrow
-        /// of the application (for Biatec and Pact pools the application address) is a 400.
+        /// of the application (for Biatec and Pact pools the application address) or a protocol other than the pool's is
+        /// a 400.
         /// </remarks>
         /// <param name="protocol">Protocol whose pool processor reads the pool (Pact, Tiny, Biatec)</param>
         /// <param name="poolId">Application id of the pool</param>
@@ -104,17 +105,23 @@ namespace AVMTradeReporter.Controllers
                 {
                     return BadRequest(new { error = "Invalid pool: " + violation });
                 }
-                var processor = _poolRepository.GetPoolProcessor(protocol);
-                if (processor == null)
-                {
-                    return BadRequest(new { error = "No pool processor for the protocol" });
-                }
                 // a refresh of a known pool only; with the application id of the cached pool, so that one pool's record
                 // can never be filled with the state of another application
                 var known = _poolRepository.GetCachedPool(poolAddress);
                 if (known == null || known.PoolAppId != poolId)
                 {
                     return NotFound(new { error = "Pool not found" });
+                }
+                // ...and read by the processor of the pool's own protocol: another one fails on the state layout after its
+                // algod reads, and a pool labelled Scam (no processor) must not be relabelled by the protocol it imitates
+                if (known.Protocol != protocol)
+                {
+                    return BadRequest(new { error = "The pool is not a pool of the given protocol" });
+                }
+                var processor = _poolRepository.GetPoolProcessor(protocol);
+                if (processor == null)
+                {
+                    return BadRequest(new { error = "No pool processor for the protocol" });
                 }
                 return Ok(await processor.LoadPoolAsync(poolAddress, poolId));
             }

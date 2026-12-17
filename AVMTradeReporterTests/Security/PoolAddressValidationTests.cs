@@ -100,6 +100,26 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
+        public void AnEvent_IsOnlyAppliedToThePoolOfItsOwnApplication()
+        {
+            var biatec = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec };
+            var tiny = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Tiny };
+
+            Assert.That(PoolAddressValidator.GetEventViolation(biatec, DEXProtocol.Biatec, BiatecPoolAddress, BiatecAppId), Is.Null);
+            Assert.That(PoolAddressValidator.GetEventViolation(tiny, DEXProtocol.Tiny, TinyPoolAddress, 1002541853), Is.Null);
+
+            // [pay -> real pool][call of a foreign application with a swap selector]: the processor reports a trade of the
+            // foreign application at the real pool's address
+            Assert.That(PoolAddressValidator.GetEventViolation(biatec, DEXProtocol.Biatec, BiatecPoolAddress, OtherAppId), Is.Not.Null);
+            Assert.That(PoolAddressValidator.GetEventViolation(biatec, DEXProtocol.Pact, BiatecPoolAddress, OtherAppId), Is.Not.Null);
+            Assert.That(PoolAddressValidator.GetEventViolation(tiny, DEXProtocol.Pact, TinyPoolAddress, OtherAppId), Is.Not.Null);
+            // a pool stored without an application id still refuses an application event at an address that is not the application's
+            var withoutId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = 0, Protocol = DEXProtocol.Tiny };
+            Assert.That(PoolAddressValidator.GetEventViolation(withoutId, DEXProtocol.Pact, TinyPoolAddress, OtherAppId), Is.Not.Null);
+            Assert.That(PoolAddressValidator.GetEventViolation(withoutId, DEXProtocol.Tiny, TinyPoolAddress, 1002541853), Is.Null);
+        }
+
+        [Test]
         public void AKeyInALogLine_CannotForgeALine()
         {
             Assert.That(PoolAddressValidator.ForLog("a\r\nERROR forged"), Is.EqualTo("a??ERROR forged"));
@@ -241,10 +261,24 @@ namespace AVMTradeReporterTests.Security
             Assert.That(processor.Calls, Is.Empty);
         }
 
+        [TestCase(DEXProtocol.Biatec, DEXProtocol.Pact)]
+        [TestCase(DEXProtocol.Pact, DEXProtocol.Biatec)]
+        // the known scam pool imitates Biatec: reloading it as Biatec would put its balances and label back for a moment
+        [TestCase(DEXProtocol.Scam, DEXProtocol.Biatec)]
+        public async Task Reload_ThroughAnotherProtocolThanThePools_IsABadRequest(DEXProtocol stored, DEXProtocol requested)
+        {
+            var (controller, processor) = CreateController(new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = stored });
+
+            var result = await controller.Reload(requested, BiatecAppId, BiatecPoolAddress);
+
+            Assert.That(StatusOf(result), Is.EqualTo(400));
+            Assert.That(processor.Calls, Is.Empty);
+        }
+
         [Test]
         public async Task Reload_WithAProtocolWithoutProcessor_IsABadRequest()
         {
-            var (controller, processor) = CreateController(KnownBiatecPool());
+            var (controller, processor) = CreateController(new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Scam });
 
             var result = await controller.Reload(DEXProtocol.Scam, BiatecAppId, BiatecPoolAddress);
 
@@ -265,7 +299,10 @@ namespace AVMTradeReporterTests.Security
 
         // ---------------------------------------------------------------- the stored records
 
-        /// <summary>A local stand-in for Elasticsearch: the pools search answers with the given pools, deletes are recorded.</summary>
+        /// <summary>
+        /// A local stand-in for Elasticsearch: the pools search answers with the given pools, delete-by-query calls and every
+        /// other request that would delete something are recorded.
+        /// </summary>
         private sealed class FakeElastic : IDisposable
         {
             private readonly HttpListener _listener = new();
@@ -274,8 +311,12 @@ namespace AVMTradeReporterTests.Security
 
             public Uri Url { get; }
             public ConcurrentQueue<string> DeletedIds { get; } = new();
-            /// <summary>Answer deletes like Elasticsearch does for a document that is not there (404, thrown by the client).</summary>
-            public bool DeletesFindNothing { get; set; }
+            /// <summary>Every request, for the message of a failed assertion.</summary>
+            public ConcurrentQueue<string> Requests { get; } = new();
+            /// <summary>Every DELETE request: a document id in a path can turn DELETE /pools/_doc/{id} into DELETE /pools/ (id "..").</summary>
+            public ConcurrentQueue<string> DeleteRequests { get; } = new();
+            /// <summary>Answer the delete-by-query like Elasticsearch without a 'pools' index (404, thrown by the client).</summary>
+            public bool IndexIsMissingForDeletes { get; set; }
 
             public FakeElastic(IEnumerable<PoolModel> pools)
             {
@@ -324,22 +365,37 @@ namespace AVMTradeReporterTests.Security
                         HttpListenerContext ctx;
                         try { ctx = await _listener.GetContextAsync(); } catch { return; }
                         var path = ctx.Request.Url!.AbsolutePath;
+                        Requests.Enqueue(ctx.Request.HttpMethod + " " + ctx.Request.RawUrl);
                         var status = 200;
                         string body;
-                        if (ctx.Request.HttpMethod == "DELETE" && path.StartsWith("/pools/_doc/", StringComparison.Ordinal))
+                        if (ctx.Request.HttpMethod == "DELETE")
                         {
-                            // RawUrl keeps the escaping the client sent: an id like "../../x" must arrive as ONE path segment
-                            var rawId = ctx.Request.RawUrl!.Substring("/pools/_doc/".Length).Split('?')[0];
-                            Assert.That(rawId, Does.Not.Contain("/"), "the document id was not escaped");
-                            var id = Uri.UnescapeDataString(rawId);
-                            DeletedIds.Enqueue(id);
-                            status = DeletesFindNothing ? 404 : 200;
-                            body = JsonSerializer.Serialize(new Dictionary<string, object>
+                            // RawUrl: what the client really sent, before any normalisation
+                            DeleteRequests.Enqueue(ctx.Request.RawUrl!);
+                            body = "{\"acknowledged\":true}";
+                        }
+                        else if (ctx.Request.HttpMethod == "POST" && ctx.Request.RawUrl!.Split('?')[0] == "/pools/_delete_by_query")
+                        {
+                            // the client compresses request bodies
+                            var gzip = string.Equals(ctx.Request.Headers["Content-Encoding"], "gzip", StringComparison.OrdinalIgnoreCase);
+                            using var input = gzip ? new System.IO.Compression.GZipStream(ctx.Request.InputStream, System.IO.Compression.CompressionMode.Decompress) : ctx.Request.InputStream;
+                            using var reader = new StreamReader(input, Encoding.UTF8);
+                            using var query = JsonDocument.Parse(await reader.ReadToEndAsync());
+                            // exactly { "query": { "ids": { "values": [...] } } } - anything else could match other documents
+                            var root = query.RootElement.EnumerateObject().ToList();
+                            var ids = root.Count == 1 && root[0].Name == "query" ? root[0].Value.EnumerateObject().ToList() : new();
+                            if (ids.Count == 1 && ids[0].Name == "ids" && ids[0].Value.EnumerateObject().Select(v => v.Name).SequenceEqual(new[] { "values" }))
                             {
-                                ["_index"] = "pools", ["_id"] = id, ["_version"] = 2, ["result"] = DeletesFindNothing ? "not_found" : "deleted",
-                                ["_shards"] = new Dictionary<string, object> { ["total"] = 1, ["successful"] = 1, ["failed"] = 0 },
-                                ["_seq_no"] = 1, ["_primary_term"] = 1,
-                            });
+                                // the client writes one id as a string, several as an array
+                                var values = ids[0].Value.GetProperty("values");
+                                foreach (var id in values.ValueKind == JsonValueKind.Array ? values.EnumerateArray().ToList() : new List<JsonElement> { values }) DeletedIds.Enqueue(id.GetString()!);
+                            }
+                            else
+                            {
+                                DeleteRequests.Enqueue("unexpected delete-by-query: " + query.RootElement.GetRawText());
+                            }
+                            status = IndexIsMissingForDeletes ? 404 : 200;
+                            body = IndexIsMissingForDeletes ? IndexNotFoundBody : "{\"took\":1,\"timed_out\":false,\"total\":1,\"deleted\":1,\"batches\":1,\"version_conflicts\":0,\"noops\":0,\"retries\":{\"bulk\":0,\"search\":0},\"throttled_millis\":0,\"requests_per_second\":-1.0,\"throttled_until_millis\":0,\"failures\":[]}";
                         }
                         else if (path == "/pools/_search")
                         {
@@ -379,7 +435,12 @@ namespace AVMTradeReporterTests.Security
             }
         }
 
-        private static readonly string[] StoredMadeUpKeys = { "FAKEPOOLWRITE1", "a/b", "../../x", "x?y", "sp ace" };
+        private const string IndexNotFoundBody =
+            "{\"error\":{\"root_cause\":[{\"type\":\"index_not_found_exception\",\"reason\":\"no such index [pools]\",\"resource.type\":\"index_or_alias\",\"resource.id\":\"pools\",\"index_uuid\":\"_na_\",\"index\":\"pools\"}],\"type\":\"index_not_found_exception\",\"reason\":\"no such index [pools]\",\"resource.type\":\"index_or_alias\",\"resource.id\":\"pools\",\"index_uuid\":\"_na_\",\"index\":\"pools\"},\"status\":404}";
+
+        // the keys found on mainnet, and the two that are path segments of their own: as a document id in a URL, ".."
+        // turns "delete this document" into "delete the index"
+        private static readonly string[] StoredMadeUpKeys = { "FAKEPOOLWRITE1", "a/b", "../../x", "x?y", "sp ace", "..", ".", "_all", "*" };
 
         private static List<PoolModel> StoredPools()
         {
@@ -387,8 +448,9 @@ namespace AVMTradeReporterTests.Security
             {
                 new() { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
                 new() { PoolAddress = TinyPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Tiny },
-                // a valid address, but not the escrow of the application it copies
-                new() { PoolAddress = OtherPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
+                // a valid address that is not the escrow of its application: reported, never deleted - the label of a stored
+                // pool is not evidence (a real Tiny pool relabelled Pact by an event looks exactly like this)
+                new() { PoolAddress = OtherPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Pact },
             };
             pools.AddRange(StoredMadeUpKeys.Select(k => new PoolModel { PoolAddress = k, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec }));
             return pools;
@@ -411,9 +473,9 @@ namespace AVMTradeReporterTests.Security
 
         [TestCase(false)]
         [TestCase(true)]
-        public async Task AStart_RemovesStoredRecordsThatCannotBeAPool(bool deletesFindNothing)
+        public async Task AStart_RemovesStoredRecordsThatCannotBeAPool(bool indexIsMissingForDeletes)
         {
-            using var elastic = new FakeElastic(StoredPools()) { DeletesFindNothing = deletesFindNothing };
+            using var elastic = new FakeElastic(StoredPools()) { IndexIsMissingForDeletes = indexIsMissingForDeletes };
             var repository = CreateRepository(elastic.CreateClient());
 
             await repository.InitializeAsync(CancellationToken.None);
@@ -421,14 +483,17 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.PoolLoadSucceeded, Is.True);
             Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null, "the real pool must stay");
             Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null, "a Tiny pool is not an application address and must stay");
-            var expectedRemoved = StoredMadeUpKeys.Append(OtherPoolAddress).ToArray();
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null, "a valid address is never removed on its label alone");
+            var expectedRemoved = StoredMadeUpKeys;
             foreach (var key in expectedRemoved)
             {
                 Assert.That(repository.GetCachedPool(key), Is.Null, $"'{key}' is still served");
             }
             Assert.That(repository.GetAllPoolAddresses().Intersect(expectedRemoved), Is.Empty);
             // also removed from the store, otherwise the next start loads them again
-            Assert.That(elastic.DeletedIds, Is.EquivalentTo(expectedRemoved));
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(expectedRemoved), "requests: " + string.Join(" | ", elastic.Requests));
+            // and by nothing but id queries: no request whose path is built from a stored key
+            Assert.That(elastic.DeleteRequests, Is.Empty);
         }
     }
 }

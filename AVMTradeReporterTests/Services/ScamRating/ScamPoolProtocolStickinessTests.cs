@@ -20,7 +20,9 @@ namespace AVMTradeReporterTests.Services.ScamRating
     public class ScamPoolProtocolStickinessTests
     {
         private const ulong KnownScamPoolAppId = 3680724745UL;
-        private const string ScamPoolAddress = "SCAMPOOLADDRESS";
+        // a Biatec pool lives at its application address: events for any other address are not applied (PoolAddressValidator)
+        private static readonly string ScamPoolAddress = Algorand.Address.ForApplication(KnownScamPoolAppId).EncodeAsString();
+        private static readonly string HonestPoolAddress = Algorand.Address.ForApplication(1).EncodeAsString();
 
         private static PoolRepository CreateRepository()
         {
@@ -169,7 +171,7 @@ namespace AVMTradeReporterTests.Services.ScamRating
         {
             var repository = CreateRepository();
             var honest = CreateScamPoolAsSeenByBiatecProcessor();
-            honest.PoolAddress = "HONESTPOOL";
+            honest.PoolAddress = HonestPoolAddress;
             honest.PoolAppId = 1;
             honest.ApprovalProgramHash = "d5af0104faa636835883acc9096d9908b4a1e2caa6fe8d662e62b141ec8b41b1";
             await repository.StorePoolAsync(honest, false, CancellationToken.None);
@@ -177,7 +179,7 @@ namespace AVMTradeReporterTests.Services.ScamRating
             await repository.UpdatePoolFromTrade(new Trade
             {
                 TxId = "SWAP2",
-                PoolAddress = "HONESTPOOL",
+                PoolAddress = HonestPoolAddress,
                 PoolAppId = 1,
                 Protocol = DEXProtocol.Biatec,
                 TradeState = TxState.Confirmed,
@@ -186,7 +188,7 @@ namespace AVMTradeReporterTests.Services.ScamRating
                 B = 62_100_000_000,
                 L = 1,
             }, CancellationToken.None);
-            var stored = await repository.GetPoolAsync("HONESTPOOL", CancellationToken.None);
+            var stored = await repository.GetPoolAsync(HonestPoolAddress, CancellationToken.None);
 
             Assert.Multiple(() =>
             {

@@ -539,9 +539,23 @@ query parameter of every endpoint is anonymous input.
 - **The reload endpoint only refreshes a pool the cache already holds, with the application id
   it is stored with** (404 otherwise). An API call never creates a pool - the indexer does,
   from chain events.
-- **A start removes loaded records that violate the rule** (`PoolRepository.PurgeInvalidPoolsAsync`:
-  cache, Redis, Elasticsearch), before volumes and aggregated pairs are derived. It only
-  removes on evidence: a stored pool without an application id is kept.
+  The protocol must be the cached pool's too (a pool labelled `Scam` is never reloaded as
+  the protocol it imitates).
+- **An event is only applied to the pool of its own application**
+  (`PoolAddressValidator.GetEventViolation` in `UpdatePoolFromTrade` / `UpdatePoolFromLiquidity`).
+  A swap processor is selected by the first application argument and several take the pool
+  address from the receiver of the deposit, so `[pay -> real pool][call of my own app with a
+  swap selector]` yields a "trade" of a foreign application at a real pool's address. Checked
+  against 9 000 mainnet trades and 3 000 liquidity events: the event's application id always
+  equals the pool's.
+- **A start removes loaded records whose key is not an address at all**
+  (`PoolRepository.PurgeInvalidPoolsAsync`: cache, Redis, Elasticsearch), before volumes and
+  aggregated pairs are derived. A record under a *valid* address that does not match its
+  application is only logged: the protocol label of a stored pool is not evidence (a real Tiny
+  pool may carry the label Pact).
+- **Never put a stored key into an Elasticsearch URL path.** The purge deletes with a
+  delete-by-query on `ids`: the client leaves the document id `..` unescaped, and
+  `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole index.
 
 Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
 

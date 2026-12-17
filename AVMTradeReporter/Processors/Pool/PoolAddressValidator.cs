@@ -7,7 +7,8 @@ namespace AVMTradeReporter.Processors.Pool
     /// A pool is keyed by its escrow address everywhere (cache, Redis, Elasticsearch, aggregated pairs), so a pool stored
     /// under an address that is not the pool's own is a second copy of that pool: its reserves count twice in the pair.
     /// The address handed to a pool processor is not always derived from chain data by us (the reload endpoint took it
-    /// from the query string, a swap processor takes it from the receiver of the deposit), hence this check:
+    /// from the query string, a swap processor takes it from the receiver of the deposit), hence this check before a pool
+    /// is loaded (<see cref="EnsureValid"/>) and before an event is applied to a known pool (<see cref="GetEventViolation"/>):
     /// <list type="bullet">
     /// <item>every protocol: the address is a valid Algorand address;</item>
     /// <item>Biatec and Pact: the pool is an application and its escrow is the application's own address.</item>
@@ -48,15 +49,30 @@ namespace AVMTradeReporter.Processors.Pool
         }
 
         /// <summary>
-        /// Why a stored pool cannot be a real pool, or null when nothing speaks against it. Unlike a load, a stored pool
-        /// without an application id is not a violation: there is nothing to compare its address with, and a record is
-        /// only ever removed on evidence.
+        /// Why a stored pool does not look like the pool its label says, or null. Not a reason to delete it: the protocol
+        /// label of a stored pool is not evidence (an event or a fallback refresh may have relabelled a real Tiny pool
+        /// "Pact"), so only <see cref="IsValidAddress"/> decides what a start removes.
         /// </summary>
         public static string? GetViolation(AVMTradeReporter.Models.Data.Pool pool)
         {
             if (!IsValidAddress(pool.PoolAddress)) return "the pool address is not a valid address";
             if (pool.PoolAppId == 0) return null;
             return GetViolation(pool.Protocol, pool.PoolAddress, pool.PoolAppId);
+        }
+
+        /// <summary>
+        /// Why a trade / liquidity event must not be applied to the pool cached under its address, or null. A swap
+        /// processor is selected by the first application argument and several take the pool address from the receiver of
+        /// the deposit, so anyone can produce an "event" of their own application that names a real pool's address: applied,
+        /// it would replace that pool's reserves and protocol with the state of the foreign application.
+        /// </summary>
+        public static string? GetEventViolation(AVMTradeReporter.Models.Data.Pool pool, DEXProtocol eventProtocol, string? eventPoolAddress, ulong eventPoolAppId)
+        {
+            if (pool.PoolAppId != 0 && eventPoolAppId != pool.PoolAppId)
+            {
+                return $"the event is of application {eventPoolAppId}, the pool is application {pool.PoolAppId}";
+            }
+            return IsApplicationEscrowProtocol(eventProtocol) ? GetViolation(eventProtocol, eventPoolAddress, eventPoolAppId) : null;
         }
 
         /// <summary>

@@ -134,25 +134,40 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// Removes the loaded pools whose key cannot be the pool's escrow (<see cref="PoolAddressValidator"/>) from the cache
-        /// and from both stores. Such records were written through the reload endpoint when it took the address from the
-        /// query string (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a
-        /// second time in its pair. Only what the loaders just read from the stores is checked (what the processors add
-        /// later is validated by them). Runs on every start, so a record a pod of the previous version wrote back during a
-        /// rollout is gone after the next one. A store that cannot be reached is logged and never fails the start: the
-        /// record is out of this pod's cache either way.
+        /// Removes the loaded pools whose key is not an address at all (<see cref="PoolAddressValidator.IsValidAddress"/>)
+        /// from the cache and from both stores. Such records were written through the reload endpoint when it took the
+        /// address from the query string (issue #50): each is a copy of a real pool under a made up key and counts that
+        /// pool's reserves a second time in its pair. Only what the loaders just read from the stores is checked (what the
+        /// processors add later is validated by them). Runs on every start, so a record a pod of the previous version wrote
+        /// back during a rollout is gone after the next one. A store that cannot be reached is logged and never fails the
+        /// start: the record is out of this pod's cache either way.
+        ///
+        /// A record under a VALID address that is not the address of its application is kept and only reported: its
+        /// protocol label is not evidence (a real Tiny pool can carry the label Pact), and the periodic refresh corrects
+        /// or fails such a record on its own.
+        ///
+        /// The Elasticsearch delete is a delete-by-query on the document id, never DELETE /pools/_doc/{id}: the key is
+        /// arbitrary text, and the id ".." in a path makes that request DELETE /pools/ - the whole index.
         /// </summary>
         private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
         {
             while (_keysLoadedFromStores.TryDequeue(out var key))
             {
                 if (!_poolsCache.TryGetValue(key, out var pool)) continue;
-                var violation = PoolAddressValidator.GetViolation(pool);
-                if (violation == null) continue;
+                if (PoolAddressValidator.IsValidAddress(key) && key == pool.PoolAddress)
+                {
+                    var suspicion = PoolAddressValidator.GetViolation(pool);
+                    if (suspicion != null)
+                    {
+                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}",
+                            key, pool.PoolAppId, pool.Protocol, suspicion);
+                    }
+                    continue;
+                }
 
                 _poolsCache.TryRemove(key, out _);
-                _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): {violation}",
-                    PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol, violation);
+                _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): its key is not a pool address",
+                    PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol);
 
                 try
                 {
@@ -170,16 +185,18 @@ namespace AVMTradeReporter.Repository
                 {
                     if (_elasticClient != null)
                     {
-                        await _elasticClient.DeleteAsync<Pool>(key, d => d.Index("pools"), cancellationToken);
+                        await _elasticClient.DeleteByQueryAsync<Pool>(d => d
+                            .Indices("pools")
+                            .Query(q => q.Ids(i => i.Values(new Ids(new[] { new Id(key) })))), cancellationToken);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
                     throw;
                 }
-                catch (Exception ex) when (IsDocumentNotFound(ex))
+                catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
                 {
-                    // not in Elasticsearch (the record came from Redis only, or another pod removed it first)
+                    // no 'pools' index at all: the record came from Redis only
                 }
                 catch (Exception ex)
                 {
@@ -187,10 +204,6 @@ namespace AVMTradeReporter.Repository
                 }
             }
         }
-
-        /// <summary>The client is built with ThrowExceptions(): deleting a document that does not exist is thrown as a 404.</summary>
-        private static bool IsDocumentNotFound(Exception ex) =>
-            ex is Elastic.Transport.TransportException transport && transport.ApiCallDetails?.HttpStatusCode == 404;
 
         private SemaphoreSlim GetPoolSemaphore(string poolAddress)
         {
@@ -686,6 +699,14 @@ namespace AVMTradeReporter.Repository
                     return;
                 }
 
+                // an "event" of another application that only names this pool's address must not touch the pool
+                var tradeViolation = PoolAddressValidator.GetEventViolation(existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId);
+                if (tradeViolation != null)
+                {
+                    _logger.LogWarning("Skipping pool update from trade {txId} for pool {poolAddress}: {violation}", trade.TxId, trade.PoolAddress, tradeViolation);
+                    return;
+                }
+
                 // Only update if timestamp is equal or larger
                 if (trade.Timestamp.HasValue && existingPool.Timestamp.HasValue &&
                     trade.Timestamp.Value < existingPool.Timestamp.Value)
@@ -738,6 +759,11 @@ namespace AVMTradeReporter.Repository
                 _logger.LogDebug("Updated pool from trade: {poolAddress}_{poolAppId}_{protocol}",
                     trade.PoolAddress, trade.PoolAppId, trade.Protocol);
             }
+            catch (InvalidPoolAddressException ex)
+            {
+                // an event that names an address which is not its application's: anyone can produce these, no stack trace
+                _logger.LogWarning("No pool is created from trade {txId} for {poolAddress}_{poolAppId}: {violation}", trade.TxId, trade.PoolAddress, trade.PoolAppId, ex.Message);
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to update pool from trade {txId}", trade.TxId);
@@ -778,6 +804,14 @@ namespace AVMTradeReporter.Repository
                     await StorePoolAsync(newPool, true, cancellationToken);
                     _logger.LogInformation("Created new pool from liquidity: {poolAddress}_{poolAppId}_{protocol}",
                         liquidity.PoolAddress, liquidity.PoolAppId, liquidity.Protocol);
+                    return;
+                }
+
+                // an "event" of another application that only names this pool's address must not touch the pool
+                var liquidityViolation = PoolAddressValidator.GetEventViolation(existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId);
+                if (liquidityViolation != null)
+                {
+                    _logger.LogWarning("Skipping pool update from liquidity {txId} for pool {poolAddress}: {violation}", liquidity.TxId, liquidity.PoolAddress, liquidityViolation);
                     return;
                 }
 
@@ -839,6 +873,10 @@ namespace AVMTradeReporter.Repository
 
                 _logger.LogDebug("Updated pool from liquidity: {poolAddress}_{poolAppId}_{protocol}",
                     liquidity.PoolAddress, liquidity.PoolAppId, liquidity.Protocol);
+            }
+            catch (InvalidPoolAddressException ex)
+            {
+                _logger.LogWarning("No pool is created from liquidity {txId} for {poolAddress}_{poolAppId}: {violation}", liquidity.TxId, liquidity.PoolAddress, liquidity.PoolAppId, ex.Message);
             }
             catch (Exception ex)
             {
