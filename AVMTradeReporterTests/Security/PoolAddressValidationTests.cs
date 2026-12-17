@@ -507,6 +507,7 @@ namespace AVMTradeReporterTests.Security
         {
             var cache = (ConcurrentDictionary<string, PoolModel>)typeof(PoolRepository).GetField("_poolsCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
+            cache.TryRemove(TinyPoolAddress, out _);
             foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
 
@@ -599,15 +600,79 @@ namespace AVMTradeReporterTests.Security
 
         // ---------------------------------------------------------------- the events applied to a stored pool
 
-        private static PoolRepository CreateRepositoryWithoutStores()
+        /// <summary>An algod that knows one Tiny pool: the validator application and the pool account's local state in it.</summary>
+        private sealed class TinyAlgodHandler : HttpMessageHandler
+        {
+            public bool Fail { get; set; }
+            public int Requests;
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref Requests);
+                var path = request.RequestUri!.AbsolutePath;
+                if (!Fail && path == $"/v2/applications/{TinyValidatorAppId}")
+                {
+                    return Json(new Dictionary<string, object>
+                    {
+                        ["id"] = TinyValidatorAppId,
+                        ["params"] = new Dictionary<string, object> { ["creator"] = TinyPoolAddress, ["approval-program"] = "BoEB", ["clear-state-program"] = "BoEB" },
+                    });
+                }
+                if (!Fail && path == $"/v2/accounts/{SecondTinyPoolAddress}/applications/{TinyValidatorAppId}")
+                {
+                    static Dictionary<string, object> Uint(string key, ulong value) => new()
+                    {
+                        ["key"] = key,
+                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = value, ["bytes"] = "" },
+                    };
+                    return Json(new Dictionary<string, object>
+                    {
+                        ["round"] = 1,
+                        ["app-local-state"] = new Dictionary<string, object>
+                        {
+                            ["id"] = TinyValidatorAppId,
+                            ["schema"] = new Dictionary<string, object> { ["num-uint"] = 16, ["num-byte-slice"] = 0 },
+                            ["key-value"] = new[]
+                            {
+                                Uint(TinyPoolProcessor.Base64AssetAId, 31566704), Uint(TinyPoolProcessor.Base64AssetBId, 0),
+                                Uint(TinyPoolProcessor.Base64A, 7_000), Uint(TinyPoolProcessor.Base64B, 5_000),
+                                Uint(TinyPoolProcessor.Base64LTID, 123), Uint(TinyPoolProcessor.Base64FEE_BPS, 30), Uint(TinyPoolProcessor.Base64Tiny_FEE_BPS, 6),
+                                Uint(TinyPoolProcessor.AFKey, 1), Uint(TinyPoolProcessor.BFKey, 2),
+                            },
+                        },
+                    });
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"message\":\"not found\"}", Encoding.UTF8, "application/json") });
+            }
+
+            private static Task<HttpResponseMessage> Json(object body) =>
+                Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") });
+        }
+
+        /// <summary>A repository without stores. With <paramref name="algod"/>: the Tiny and Pact processors read from it; without: no processor is registered.</summary>
+        private static PoolRepository CreateRepositoryWithoutStores(HttpMessageHandler? algod = null)
         {
             var appConfig = new OptionsWrapper<AppConfiguration>(new AppConfiguration());
             var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, appConfig, null!, null, null);
-            // no pool processor registered: a pool that has to be registered is built from the event alone
             var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
-            return new PoolRepository(null!, new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, appConfig,
+            PoolRepository? repository = null;
+            if (algod != null)
+            {
+                var api = new DefaultApi(new HttpClient(algod) { BaseAddress = new Uri("http://algod.test") });
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, _ => new TinyPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<TinyPoolProcessor>(), new MockAssetRepository()));
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(services, _ => new PactPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<PactPoolProcessor>(), new MockAssetRepository()));
+            }
+            repository = new PoolRepository(null!, new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, appConfig,
                 Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services), null, null);
+            return repository;
         }
+
+        /// <summary>Written through the old reload endpoint: the state of Pact application N under a real Tiny pool's address.</summary>
+        private static PoolModel TinyPoolStoredWithAForeignApplication() => new()
+        {
+            PoolAddress = SecondTinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Pact,
+            AssetIdA = 0, AssetIdB = 31566704, AssetADecimals = 6, AssetBDecimals = 6, A = 9, B = 9, Timestamp = DateTimeOffset.UtcNow.AddMinutes(-10),
+        };
 
         private static AVMTradeReporter.Models.Data.Trade ConfirmedTrade(DEXProtocol protocol, string poolAddress, ulong appId) => new()
         {
@@ -643,22 +708,72 @@ namespace AVMTradeReporterTests.Security
             Assert.That((stored.A, stored.B, stored.PoolAppId, stored.Protocol), Is.EqualTo((500UL, 700UL, TinyValidatorAppId, DEXProtocol.Tiny)));
         }
 
-        [Test]
-        public async Task AStoredRecordThatCannotBeThatPool_IsReplacedByThePoolOfAGenuineEvent()
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AStoredRecordThatCannotBeThatPool_IsReplacedByThePoolOfAGenuineEvent(bool liquidityEvent)
         {
-            // written through the old reload endpoint: the state of Pact application N under a real Tiny pool's address.
             // The Tiny pool's own events carry the validator id - skipping them would freeze the real pool for good.
-            var repository = CreateRepositoryWithoutStores();
-            await repository.StorePoolAsync(new PoolModel
-            {
-                PoolAddress = SecondTinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Pact,
-                AssetIdA = 0, AssetIdB = 31566704, AssetADecimals = 6, AssetBDecimals = 6, A = 9, B = 9, Timestamp = DateTimeOffset.UtcNow.AddMinutes(-10),
-            }, false, CancellationToken.None);
+            var algod = new TinyAlgodHandler();
+            var repository = CreateRepositoryWithoutStores(algod);
+            await repository.StorePoolAsync(TinyPoolStoredWithAForeignApplication(), false, CancellationToken.None);
 
-            await repository.UpdatePoolFromTrade(ConfirmedTrade(DEXProtocol.Tiny, SecondTinyPoolAddress, TinyValidatorAppId), CancellationToken.None);
+            if (liquidityEvent)
+            {
+                await repository.UpdatePoolFromLiquidity(new AVMTradeReporter.Models.Data.Liquidity
+                {
+                    TxId = "LIQ", PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny, TxState = TxState.Confirmed,
+                    Timestamp = DateTimeOffset.UtcNow.AddHours(-1), A = 1, B = 1,
+                }, CancellationToken.None);
+            }
+            else
+            {
+                var trade = ConfirmedTrade(DEXProtocol.Tiny, SecondTinyPoolAddress, TinyValidatorAppId);
+                trade.Timestamp = DateTimeOffset.UtcNow.AddHours(-1); // older than the chain read: the read state stays
+                await repository.UpdatePoolFromTrade(trade, CancellationToken.None);
+            }
 
             var stored = repository.GetCachedPool(SecondTinyPoolAddress)!;
-            Assert.That((stored.PoolAppId, stored.Protocol, stored.A), Is.EqualTo((TinyValidatorAppId, DEXProtocol.Tiny, 1UL)));
+            Assert.That((stored.PoolAppId, stored.Protocol), Is.EqualTo((TinyValidatorAppId, DEXProtocol.Tiny)));
+            Assert.That(stored.ApprovalProgramHash, Is.Not.Empty, "read from chain");
+            Assert.That(stored.AssetIdLP, Is.EqualTo(123UL));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AStoredRecord_IsNotGivenUp_WhenThePoolOfTheEventCannotBeReadFromChain(bool processorsRegistered)
+        {
+            // a forged Tiny event (the format of the address is all that can be checked) or a genuine one while algod
+            // fails: a wrong record is still listed and refreshed, a missing one is not
+            var algod = new TinyAlgodHandler { Fail = true };
+            var repository = CreateRepositoryWithoutStores(processorsRegistered ? algod : null);
+            var record = TinyPoolStoredWithAForeignApplication();
+            await repository.StorePoolAsync(record, false, CancellationToken.None);
+
+            await repository.UpdatePoolFromTrade(ConfirmedTrade(DEXProtocol.Tiny, SecondTinyPoolAddress, TinyValidatorAppId), CancellationToken.None);
+            await repository.UpdatePoolFromLiquidity(new AVMTradeReporter.Models.Data.Liquidity
+            {
+                TxId = "LIQ", PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny, TxState = TxState.Confirmed,
+                Timestamp = DateTimeOffset.UtcNow, A = 1, B = 1,
+            }, CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.SameAs(record));
+            Assert.That((record.PoolAppId, record.A, record.B), Is.EqualTo((OtherAppId, 9UL, 9UL)));
+            if (processorsRegistered) Assert.That(algod.Requests, Is.GreaterThan(0), "the chain read was attempted");
+        }
+
+        [Test]
+        public async Task AFailedPactLoad_OfAnIdThatIsNoKnownPool_KeepsNoLock()
+        {
+            // the application address of ANY id passes the address check, so the reload endpoint reaches this for made up ids
+            var locks = (System.Collections.IDictionary)typeof(PactPoolProcessor).GetField("_loadLocks", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            var repository = CreateRepositoryWithoutStores();
+            var api = new DefaultApi(new HttpClient(new TinyAlgodHandler()) { BaseAddress = new Uri("http://algod.test") });
+            var processor = new PactPoolProcessor(api, repository, new LoggerFactory().CreateLogger<PactPoolProcessor>(), new MockAssetRepository());
+            const ulong madeUpId = 987_654_321_012;
+
+            await Assert.CatchAsync(() => processor.LoadPoolAsync(Address.ForApplication(madeUpId).EncodeAsString(), madeUpId));
+
+            Assert.That(locks.Contains(madeUpId), Is.False);
         }
 
         // ---------------------------------------------------------------- the events

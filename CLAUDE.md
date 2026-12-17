@@ -556,8 +556,10 @@ query parameter of every endpoint is anonymous input.
   equals the pool's. One exception (`PoolRepository.AcceptEventForPool`): when the stored
   record itself cannot be the pool its label says (an application protocol at an address
   that is not the application's) and the event is consistent on its own, the record is the
-  wrong one - it is dropped and the pool registered again from the event. Skipping would
-  freeze the real pool: nothing else corrects a stored application id.
+  wrong one - it is replaced by the pool of the event, read from chain. Skipping would
+  freeze the real pool: nothing else corrects a stored application id. The record is only
+  given up once that read succeeded (a forged Tiny event passes the format check, algod can
+  fail): a wrong record is still listed and refreshed, a missing one is not.
 - **A start removes loaded records that cannot be a pool**
   (`PoolRepository.PurgeInvalidPoolsAsync`: cache, Redis, Elasticsearch), before volumes and
   aggregated pairs are derived: a key that is not an address at all, and a record of an
