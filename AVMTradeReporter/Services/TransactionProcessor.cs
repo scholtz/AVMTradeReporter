@@ -122,6 +122,22 @@ namespace AVMTradeReporter.Services
             return failed;
         }
 
+        /// <summary>
+        /// False for an "event" that names a pool address which cannot be the escrow of the called application
+        /// (<see cref="Processors.Pool.PoolAddressValidator"/>). The processors are selected by the first application
+        /// argument and several take the pool address from the receiver of the deposit, so
+        /// [pay -> a real pool][call of any application with a swap selector] would otherwise be indexed, broadcast and
+        /// charted as a trade of that real pool. Such an event is dropped before it is registered anywhere.
+        /// </summary>
+        private bool IsEventOfItsPool(DEXProtocol protocol, string? poolAddress, ulong poolAppId, string topTxId)
+        {
+            var violation = Processors.Pool.PoolAddressValidator.GetViolation(protocol, poolAddress, poolAppId);
+            if (violation == null) return true;
+            // debug: anyone can produce these at will, they must not cost a log line per transaction while catching up
+            _logger.LogDebug("Ignoring {protocol} event of application {poolAppId} in {topTxId}: {violation}", protocol, poolAppId, topTxId, violation);
+            return false;
+        }
+
         public async Task ProcessTransaction(
             Algorand.Algod.Model.Transactions.SignedTransaction current,
             Algorand.Algod.Model.Transactions.SignedTransaction? previous1,
@@ -146,7 +162,7 @@ namespace AVMTradeReporter.Services
                     if (swapProcessors.TryGetValue(firstAppArg, out var swapProcessor))
                     {
                         var trade = swapProcessor.GetTrade(current, previous1, block, txGroup, topTxId, trader, tradeState);
-                        if (trade != null)
+                        if (trade != null && IsEventOfItsPool(trade.Protocol, trade.PoolAddress, trade.PoolAppId, topTxId))
                         {
                             if (position != null)
                             {
@@ -159,7 +175,7 @@ namespace AVMTradeReporter.Services
                     if (liquidityProcessors.TryGetValue(firstAppArg, out var liquidityProcessor))
                     {
                         var liqUpdate = liquidityProcessor.GetLiquidityUpdate(current, previous1, previous2, block, txGroup, topTxId, trader, tradeState);
-                        if (liqUpdate != null)
+                        if (liqUpdate != null && IsEventOfItsPool(liqUpdate.Protocol, liqUpdate.PoolAddress, liqUpdate.PoolAppId, topTxId))
                         {
                             if (position != null)
                             {

@@ -934,6 +934,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
         {
             private readonly List<PoolModel> _pools = new();
             public PoolModel? OnChain { get; set; }
+            public Exception? LoadThrows { get; set; }
             public int Loads;
 
             public RegisteringPools(PoolModel initial) => _pools.Add(initial);
@@ -953,7 +954,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             public AVMTradeReporter.Processors.Pool.IPoolProcessor? GetPoolProcessor(DEXProtocol protocol)
             {
                 var processor = new Mock<AVMTradeReporter.Processors.Pool.IPoolProcessor>();
-                processor.Setup(p => p.LoadPoolAsync(It.IsAny<string>(), It.IsAny<ulong>())).Returns(() => { Loads++; return Task.FromResult(OnChain!); });
+                processor.Setup(p => p.LoadPoolAsync(It.IsAny<string>(), It.IsAny<ulong>())).Returns(() => { Loads++; if (LoadThrows != null) throw LoadThrows; return Task.FromResult(OnChain!); });
                 return processor.Object;
             }
         }
@@ -987,6 +988,24 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             Assert.That((await service.GetEventsJsonAsync(10, 10, default)).Outcome, Is.EqualTo(CoinGeckoOutcome.Unavailable), "one load attempt, failed");
             var events = Events(await service.GetEventsJsonAsync(10, 10, default));
             Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-OK" }), "attempts used up: the pool's events are skipped, the rest is served");
+        }
+
+        [Test]
+        public async Task Events_OfAnAddressThatIsNotThePoolOfItsApplication_AreSkippedAtOnce_NotRetried()
+        {
+            // a forged group stored as a trade: the processor refuses the address for good, a 503 would only delay the range
+            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
+            var forged = Swap("FORGED", 10, 1, 0, appId: 424242);
+            forged.PoolAddress = "NOTTHEPOOLOF424242";
+            _source.Trades.Add(forged);
+            _source.Trades.Add(Swap("OK", 10, 2, 0));
+            _config.CoinGecko.UnknownPoolLoadAttempts = 10;
+            var service = new CoinGeckoService(Options.Create(_config), _tracker, _source, pools, _assets.Object, new ServiceCollection().BuildServiceProvider(), NullLogger<CoinGeckoService>.Instance, _time);
+
+            var events = Events(await service.GetEventsJsonAsync(10, 10, default));
+
+            Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-OK" }));
+            Assert.That(pools.Loads, Is.EqualTo(1));
         }
 
         [Test]

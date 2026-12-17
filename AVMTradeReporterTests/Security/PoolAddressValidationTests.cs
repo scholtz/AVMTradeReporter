@@ -11,6 +11,7 @@ using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Models.Data.Enums;
 using AVMTradeReporter.Processors.Pool;
 using AVMTradeReporter.Repository;
+using AVMTradeReporterTests.Processors;
 using Elastic.Clients.Elasticsearch;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -35,6 +36,8 @@ namespace AVMTradeReporterTests.Security
         private const ulong OtherAppId = 3728227896;
         // a real Tiny pool (logic signature account) - valid, and not an application address
         private const string TinyPoolAddress = "2PIFZW53RHCSFSYMCFUBW4XOCXOMB7XOYQSQ6KGT3KVGJTL4HM6COZRNMM";
+        private const string SecondTinyPoolAddress = "E3CM5G2PMOS2IDKWLQDUSXUKUPJNY4HM4XOS4GJD2STQB7EJJC4HJLIXFE";
+        private const ulong TinyValidatorAppId = 1002541853;
         private static readonly string BiatecPoolAddress = Address.ForApplication(BiatecAppId).EncodeAsString();
         private static readonly string OtherPoolAddress = Address.ForApplication(OtherAppId).EncodeAsString();
 
@@ -261,11 +264,31 @@ namespace AVMTradeReporterTests.Security
             Assert.That(processor.Calls, Is.Empty);
         }
 
+        [Test]
+        public async Task Reload_MayCorrectAWrongLabel_TheWayThePeriodicRefreshDoes()
+        {
+            // a Pact pool registered as Tiny (old pools), and a Tiny pool an event relabelled Pact: its application id is
+            // the Tiny validator's, which is no pool
+            var pactStoredAsTiny = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Tiny };
+            var tinyStoredAsPact = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Pact };
+            var tinyStoredAsBiatec = new PoolModel { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Biatec };
+            var (controller, processor) = CreateController(pactStoredAsTiny, tinyStoredAsPact, tinyStoredAsBiatec);
+
+            Assert.That(StatusOf(await controller.Reload(DEXProtocol.Pact, BiatecAppId, BiatecPoolAddress)), Is.EqualTo(200));
+            Assert.That(StatusOf(await controller.Reload(DEXProtocol.Tiny, TinyValidatorAppId, TinyPoolAddress)), Is.EqualTo(200));
+            Assert.That(StatusOf(await controller.Reload(DEXProtocol.Tiny, TinyValidatorAppId, SecondTinyPoolAddress)), Is.EqualTo(200));
+            Assert.That(processor.Calls, Has.Count.EqualTo(3));
+        }
+
         [TestCase(DEXProtocol.Biatec, DEXProtocol.Pact)]
         [TestCase(DEXProtocol.Pact, DEXProtocol.Biatec)]
+        // an application pool whose address IS the application's cannot be a Tiny pool
+        [TestCase(DEXProtocol.Biatec, DEXProtocol.Tiny)]
+        [TestCase(DEXProtocol.Pact, DEXProtocol.Tiny)]
         // the known scam pool imitates Biatec: reloading it as Biatec would put its balances and label back for a moment
         [TestCase(DEXProtocol.Scam, DEXProtocol.Biatec)]
-        public async Task Reload_ThroughAnotherProtocolThanThePools_IsABadRequest(DEXProtocol stored, DEXProtocol requested)
+        [TestCase(DEXProtocol.Scam, DEXProtocol.Tiny)]
+        public async Task Reload_ThroughAProtocolThatCannotBeThePools_IsABadRequest(DEXProtocol stored, DEXProtocol requested)
         {
             var (controller, processor) = CreateController(new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = stored });
 
@@ -448,9 +471,11 @@ namespace AVMTradeReporterTests.Security
             {
                 new() { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
                 new() { PoolAddress = TinyPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Tiny },
-                // a valid address that is not the escrow of its application: reported, never deleted - the label of a stored
-                // pool is not evidence (a real Tiny pool relabelled Pact by an event looks exactly like this)
-                new() { PoolAddress = OtherPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Pact },
+                // a valid address that is not the escrow of its application, and that application is no stored pool: kept.
+                // The label of a stored pool is not evidence - a real Tiny pool relabelled Pact by an event looks like this
+                new() { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Pact },
+                // a copy of the real Biatec pool above under another VALID address (the reload endpoint took any string)
+                new() { PoolAddress = OtherPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
             };
             pools.AddRange(StoredMadeUpKeys.Select(k => new PoolModel { PoolAddress = k, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec }));
             return pools;
@@ -483,8 +508,8 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.PoolLoadSucceeded, Is.True);
             Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null, "the real pool must stay");
             Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null, "a Tiny pool is not an application address and must stay");
-            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null, "a valid address is never removed on its label alone");
-            var expectedRemoved = StoredMadeUpKeys;
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null, "a valid address is never removed on its label alone");
+            var expectedRemoved = StoredMadeUpKeys.Append(OtherPoolAddress).ToArray();
             foreach (var key in expectedRemoved)
             {
                 Assert.That(repository.GetCachedPool(key), Is.Null, $"'{key}' is still served");
@@ -494,6 +519,69 @@ namespace AVMTradeReporterTests.Security
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(expectedRemoved), "requests: " + string.Join(" | ", elastic.Requests));
             // and by nothing but id queries: no request whose path is built from a stored key
             Assert.That(elastic.DeleteRequests, Is.Empty);
+            // in one batch: the start waits for this, and the number of records is whatever callers wrote
+            Assert.That(elastic.Requests.Count(r => r.Contains("_delete_by_query")), Is.EqualTo(1));
+        }
+
+        [Test]
+        public async Task AStart_WithThousandsOfInvalidRecords_CleansTheStoreInAFewRequests()
+        {
+            var junk = Enumerable.Range(0, 1200).Select(i => new PoolModel { PoolAddress = "junk-" + i, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec }).ToList();
+            using var elastic = new FakeElastic(junk);
+            var repository = CreateRepository(elastic.CreateClient());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetAllPoolAddresses().Where(a => a.StartsWith("junk-", StringComparison.Ordinal)), Is.Empty);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(junk.Select(p => p.PoolAddress)));
+            Assert.That(elastic.Requests.Count(r => r.Contains("_delete_by_query")), Is.EqualTo(3), "500 ids per request");
+        }
+
+        // ---------------------------------------------------------------- the events
+
+        /// <summary>[pay -> receiver][call of <paramref name="appId"/> with the Biatec swap selector], as seen in the transaction pool.</summary>
+        private static async Task<List<AVMTradeReporter.Models.Data.Trade>> ProcessBiatecSwapGroup(string depositReceiver, ulong appId)
+        {
+            var sender = new Address(TinyPoolAddress);
+            var deposit = new Algorand.Algod.Model.Transactions.SignedTransaction
+            {
+                Tx = new Algorand.Algod.Model.Transactions.PaymentTransaction { Sender = sender, Receiver = new Address(depositReceiver), Amount = 1 },
+            };
+            var call = new Algorand.Algod.Model.Transactions.SignedTransaction
+            {
+                Tx = new Algorand.Algod.Model.Transactions.ApplicationNoopTransaction
+                {
+                    Sender = sender,
+                    ApplicationId = appId,
+                    ApplicationArgs = new List<byte[]> { Convert.FromHexString("2013349e") },
+                },
+            };
+            var trades = new DummyTradeService();
+            var processor = new AVMTradeReporter.Services.TransactionProcessor(new LoggerFactory().CreateLogger<AVMTradeReporter.Services.TransactionProcessor>());
+
+            await processor.ProcessTransaction(call, deposit, null, null, new Digest(new byte[32]), "TOPTX", sender, TxState.TxPool, trades, new DummyLiquidityService(), CancellationToken.None);
+
+            return trades.trades;
+        }
+
+        [Test]
+        public async Task ASwapOfAPool_IsRegistered()
+        {
+            var trades = await ProcessBiatecSwapGroup(BiatecPoolAddress, BiatecAppId);
+
+            Assert.That(trades, Has.Count.EqualTo(1));
+            Assert.That(trades[0].PoolAddress, Is.EqualTo(BiatecPoolAddress));
+            Assert.That(trades[0].PoolAppId, Is.EqualTo(BiatecAppId));
+        }
+
+        [Test]
+        public async Task ACallOfAForeignApplicationThatNamesARealPool_IsNotATradeOfThatPool()
+        {
+            // the deposit goes to the real pool, the "swap" is a call of somebody's own application: before, this was
+            // indexed, broadcast and charted as a trade of the real pool (and created / overwrote the pool record)
+            var trades = await ProcessBiatecSwapGroup(BiatecPoolAddress, OtherAppId);
+
+            Assert.That(trades, Is.Empty);
         }
     }
 }

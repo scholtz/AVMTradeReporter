@@ -694,6 +694,14 @@ namespace AVMTradeReporter.Services.CoinGecko
                     return true;
                 }
             }
+            catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
+            {
+                // not transient: the stored event names an address that is not the pool of its application (a forged group,
+                // stored before such events were dropped). No retry can register it - its events are skipped at once.
+                _eventsCache.Set(attemptsKey, Math.Max(0, _config.UnknownPoolLoadAttempts), new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
+                _logger.LogWarning("CoinGecko: events of application {appId} are skipped - {violation}", appId, ex.Message);
+                return false;
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "CoinGecko: loading pool {appId} from chain failed (attempt {attempt} of {max})", appId, attempts + 1, _config.UnknownPoolLoadAttempts);

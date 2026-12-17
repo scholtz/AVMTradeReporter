@@ -19,8 +19,12 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             public int Created;
 
             public Trade? GetTrade(SignedTransaction current, SignedTransaction? previous, Algorand.Algod.Model.Block? block, Digest? txGroup, string topTxId, Address trader, TxState tradeState)
-                => new Trade { TxId = "T" + Interlocked.Increment(ref Created), TopTxId = topTxId };
+                => new Trade { TxId = "T" + Interlocked.Increment(ref Created), TopTxId = topTxId, Protocol = StubProtocol, PoolAddress = StubPoolAddress };
         }
+
+        // the processor drops an event whose pool address cannot be a pool (PoolAddressValidator): a real Tiny pool
+        private const AVMTradeReporter.Models.Data.Enums.DEXProtocol StubProtocol = AVMTradeReporter.Models.Data.Enums.DEXProtocol.Tiny;
+        private const string StubPoolAddress = "2PIFZW53RHCSFSYMCFUBW4XOCXOMB7XOYQSQ6KGT3KVGJTL4HM6COZRNMM";
 
         private static SignedTransaction AppCall(params SignedTransaction[] inner)
         {
@@ -55,7 +59,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             {
                 Calls++;
                 if (FailuresLeft-- > 0) throw new InvalidOperationException("asset lookup hiccup");
-                return new Trade { TxId = "T" + Calls, TopTxId = topTxId };
+                return new Trade { TxId = "T" + Calls, TopTxId = topTxId, Protocol = StubProtocol, PoolAddress = StubPoolAddress };
             }
         }
 

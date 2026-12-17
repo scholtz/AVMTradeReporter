@@ -86,13 +86,28 @@ namespace AVMTradeReporter.Controllers
         /// <remarks>
         /// The call never creates a pool: pools are registered by the indexer from chain events only. The address and the
         /// application id must be those of a known pool, otherwise the answer is 404; an address that cannot be the escrow
-        /// of the application (for Biatec and Pact pools the application address) or a protocol other than the pool's is
-        /// a 400.
+        /// of the application (for Biatec and Pact pools the application address) or a protocol that cannot be the
+        /// pool's is a 400.
         /// </remarks>
         /// <param name="protocol">Protocol whose pool processor reads the pool (Pact, Tiny, Biatec)</param>
         /// <param name="poolId">Application id of the pool</param>
         /// <param name="poolAddress">Escrow address of the pool</param>
         /// <returns>The refreshed pool</returns>
+        /// <summary>
+        /// Which processor may read a known pool. Its own protocol's - another one fails on the state layout after its
+        /// algod reads. A pool labelled Scam (no processor) is never relabelled by the protocol it imitates. The stored
+        /// label is not always right though, so the two corrections the periodic refresh makes are allowed here too:
+        /// Tiny and Pact pools are read by each other's processor (old pools were registered under the wrong one), and a
+        /// pool labelled with an application protocol whose address is not the application's can only be a Tiny pool.
+        /// </summary>
+        private static bool MayReloadAs(Pool known, DEXProtocol protocol)
+        {
+            if (known.Protocol == DEXProtocol.Scam || protocol == DEXProtocol.Scam) return false;
+            if (known.Protocol == protocol) return true;
+            if (known.Protocol == DEXProtocol.Tiny && protocol == DEXProtocol.Pact) return true;
+            return protocol == DEXProtocol.Tiny && PoolAddressValidator.GetViolation(known) != null;
+        }
+
         [HttpGet("reload")]
         public async Task<ActionResult<object>> Reload([FromQuery] DEXProtocol protocol, [FromQuery] ulong poolId, [FromQuery] string poolAddress)
         {
@@ -112,9 +127,7 @@ namespace AVMTradeReporter.Controllers
                 {
                     return NotFound(new { error = "Pool not found" });
                 }
-                // ...and read by the processor of the pool's own protocol: another one fails on the state layout after its
-                // algod reads, and a pool labelled Scam (no processor) must not be relabelled by the protocol it imitates
-                if (known.Protocol != protocol)
+                if (!MayReloadAs(known, protocol))
                 {
                     return BadRequest(new { error = "The pool is not a pool of the given protocol" });
                 }

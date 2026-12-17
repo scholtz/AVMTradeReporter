@@ -539,8 +539,12 @@ query parameter of every endpoint is anonymous input.
 - **The reload endpoint only refreshes a pool the cache already holds, with the application id
   it is stored with** (404 otherwise). An API call never creates a pool - the indexer does,
   from chain events.
-  The protocol must be the cached pool's too (a pool labelled `Scam` is never reloaded as
-  the protocol it imitates).
+  The protocol must be one the cached pool can be (`PoolController.MayReloadAs`: its own, or
+  the Tiny / Pact corrections the periodic refresh makes; a pool labelled `Scam` is never
+  reloaded as the protocol it imitates).
+- **An event whose pool address cannot be the escrow of the called application is dropped
+  before it is registered** (`TransactionProcessor.IsEventOfItsPool`): not indexed, not
+  broadcast, not charted, no pool created from it.
 - **An event is only applied to the pool of its own application**
   (`PoolAddressValidator.GetEventViolation` in `UpdatePoolFromTrade` / `UpdatePoolFromLiquidity`).
   A swap processor is selected by the first application argument and several take the pool
@@ -548,14 +552,19 @@ query parameter of every endpoint is anonymous input.
   swap selector]` yields a "trade" of a foreign application at a real pool's address. Checked
   against 9 000 mainnet trades and 3 000 liquidity events: the event's application id always
   equals the pool's.
-- **A start removes loaded records whose key is not an address at all**
+- **A start removes loaded records that cannot be a pool**
   (`PoolRepository.PurgeInvalidPoolsAsync`: cache, Redis, Elasticsearch), before volumes and
-  aggregated pairs are derived. A record under a *valid* address that does not match its
-  application is only logged: the protocol label of a stored pool is not evidence (a real Tiny
-  pool may carry the label Pact).
+  aggregated pairs are derived: a key that is not an address at all, and a record of an
+  application protocol under a valid address that is not the application's *when that
+  application's pool is stored under its own address too* (a second copy). Any other record
+  under a valid address is only logged: the protocol label of a stored pool is not evidence (a
+  real Tiny pool may carry the label Pact - its application id is then the Tiny validator,
+  which is no pool). The stores are cleaned in batches of 500: the start waits for this.
 - **Never put a stored key into an Elasticsearch URL path.** The purge deletes with a
   delete-by-query on `ids`: the client leaves the document id `..` unescaped, and
   `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole index.
+- Not covered: a look-alike contract. A Tiny pool's application is not checked against the
+  Tinyman validators (issue #52); only the scam rating stands against those.
 
 Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
 

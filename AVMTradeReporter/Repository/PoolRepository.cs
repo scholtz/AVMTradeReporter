@@ -134,52 +134,79 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// Removes the loaded pools whose key is not an address at all (<see cref="PoolAddressValidator.IsValidAddress"/>)
-        /// from the cache and from both stores. Such records were written through the reload endpoint when it took the
-        /// address from the query string (issue #50): each is a copy of a real pool under a made up key and counts that
-        /// pool's reserves a second time in its pair. Only what the loaders just read from the stores is checked (what the
-        /// processors add later is validated by them). Runs on every start, so a record a pod of the previous version wrote
-        /// back during a rollout is gone after the next one. A store that cannot be reached is logged and never fails the
-        /// start: the record is out of this pod's cache either way.
+        /// Removes loaded pool records that cannot be a pool from the cache and from both stores:
+        /// <list type="bullet">
+        /// <item>a record whose key is not an address at all (<see cref="PoolAddressValidator.IsValidAddress"/>);</item>
+        /// <item>a record of an application protocol under a valid address that is not the application's, when the pool
+        /// of that application is loaded under its own address too - a second copy of that pool.</item>
+        /// </list>
+        /// Such records were written through the reload endpoint when it took the address from the query string
+        /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
+        /// its pair. Only what the loaders just read from the stores is checked (what the processors add later is validated
+        /// by them). Runs on every start, so a record a pod of the previous version wrote back during a rollout is gone
+        /// after the next one. A store that cannot be reached is logged and never fails the start: the records are out of
+        /// this pod's cache either way.
         ///
-        /// A record under a VALID address that is not the address of its application is kept and only reported: its
-        /// protocol label is not evidence (a real Tiny pool can carry the label Pact), and the periodic refresh corrects
-        /// or fails such a record on its own.
+        /// A record under a valid address that does not match its application is otherwise kept and only reported: the
+        /// protocol label of a stored pool is not evidence (a real Tiny pool can carry the label Pact, its application id
+        /// is then the Tiny validator, which is no pool), and the periodic refresh relabels such a record.
         ///
-        /// The Elasticsearch delete is a delete-by-query on the document id, never DELETE /pools/_doc/{id}: the key is
-        /// arbitrary text, and the id ".." in a path makes that request DELETE /pools/ - the whole index.
+        /// The stores are cleaned in batches - the number of records is whatever was written through the endpoint, and
+        /// the start waits for this. The Elasticsearch delete is a delete-by-query on the document ids, never
+        /// DELETE /pools/_doc/{id}: a key is arbitrary text, and the id ".." in a path makes that request DELETE /pools/ -
+        /// the whole index.
         /// </summary>
         private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
         {
+            var removed = new List<string>();
             while (_keysLoadedFromStores.TryDequeue(out var key))
             {
                 if (!_poolsCache.TryGetValue(key, out var pool)) continue;
-                if (PoolAddressValidator.IsValidAddress(key) && key == pool.PoolAddress)
+                string? reason = null;
+                if (!PoolAddressValidator.IsValidAddress(key) || key != pool.PoolAddress)
                 {
-                    var suspicion = PoolAddressValidator.GetViolation(pool);
-                    if (suspicion != null)
+                    reason = "its key is not a pool address";
+                }
+                else if (PoolAddressValidator.GetViolation(pool) is string suspicion)
+                {
+                    // a valid address, an application protocol, and not the address of the application
+                    var own = Algorand.Address.ForApplication(pool.PoolAppId).EncodeAsString();
+                    if (_poolsCache.TryGetValue(own, out var real) && real.PoolAppId == pool.PoolAppId)
+                    {
+                        reason = $"application {pool.PoolAppId} is stored under its own address too";
+                    }
+                    else
                     {
                         _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}",
                             key, pool.PoolAppId, pool.Protocol, suspicion);
                     }
-                    continue;
                 }
+                if (reason == null) continue;
 
                 _poolsCache.TryRemove(key, out _);
-                _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): its key is not a pool address",
-                    PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol);
+                removed.Add(key);
+                if (removed.Count <= MaxLoggedPurgedPools)
+                {
+                    _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): {reason}",
+                        PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol, reason);
+                }
+            }
+            if (removed.Count == 0) return;
+            _logger.LogWarning("Removed {count} invalid pool records from the pool cache", removed.Count);
 
+            foreach (var batch in removed.Chunk(PurgeBatchSize))
+            {
                 try
                 {
                     if (_redisDatabase != null && _appConfig.Redis.Enabled)
                     {
-                        await _redisDatabase.KeyDeleteAsync($"{_appConfig.Redis.KeyPrefix}{key}");
-                        await _redisDatabase.SetRemoveAsync($"{_appConfig.Redis.KeyPrefix}index", key);
+                        await _redisDatabase.KeyDeleteAsync(batch.Select(k => (RedisKey)$"{_appConfig.Redis.KeyPrefix}{k}").ToArray());
+                        await _redisDatabase.SetRemoveAsync($"{_appConfig.Redis.KeyPrefix}index", batch.Select(k => (RedisValue)k).ToArray());
                     }
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to remove invalid pool record {poolKey} from Redis", PoolAddressValidator.ForLog(key));
+                    _logger.LogError(ex, "Failed to remove {count} invalid pool records from Redis", batch.Length);
                 }
                 try
                 {
@@ -187,7 +214,7 @@ namespace AVMTradeReporter.Repository
                     {
                         await _elasticClient.DeleteByQueryAsync<Pool>(d => d
                             .Indices("pools")
-                            .Query(q => q.Ids(i => i.Values(new Ids(new[] { new Id(key) })))), cancellationToken);
+                            .Query(q => q.Ids(i => i.Values(new Ids(batch.Select(k => new Id(k)))))), cancellationToken);
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -196,14 +223,17 @@ namespace AVMTradeReporter.Repository
                 }
                 catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
                 {
-                    // no 'pools' index at all: the record came from Redis only
+                    // no 'pools' index at all: the records came from Redis only
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Failed to remove invalid pool record {poolKey} from Elasticsearch", PoolAddressValidator.ForLog(key));
+                    _logger.LogError(ex, "Failed to remove {count} invalid pool records from Elasticsearch", batch.Length);
                 }
             }
         }
+
+        private const int PurgeBatchSize = 500;
+        private const int MaxLoggedPurgedPools = 50;
 
         private SemaphoreSlim GetPoolSemaphore(string poolAddress)
         {
