@@ -128,6 +128,8 @@ namespace AVMTradeReporter.Services
         /// argument and several take the pool address from the receiver of the deposit, so
         /// [pay -> a real pool][call of any application with a swap selector] would otherwise be indexed, broadcast and
         /// charted as a trade of that real pool. Such an event is dropped before it is registered anywhere.
+        /// This proves Biatec and Pact events only (the address must be the application's). A Tiny pool is a logic
+        /// signature account: only the format of its address can be checked here, see issue #52.
         /// </summary>
         private bool IsEventOfItsPool(DEXProtocol protocol, string? poolAddress, ulong poolAppId, string topTxId)
         {

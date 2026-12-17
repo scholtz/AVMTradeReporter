@@ -94,21 +94,23 @@ namespace AVMTradeReporter.Repository
                 _logger.LogInformation("Loaded {count} pools from Redis", redisLoadCount);
 
                 // If Redis is empty or disabled, load from Elasticsearch
+                var elasticLoadCount = 0;
                 if (redisLoadCount == 0)
                 {
-                    var elasticLoadCount = await LoadPoolsFromElasticsearch(cancellationToken);
+                    elasticLoadCount = await LoadPoolsFromElasticsearch(cancellationToken);
                     _logger.LogInformation("Loaded {count} pools from Elasticsearch", elasticLoadCount);
-
-                    // Save to Redis for future starts
-                    if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
-                    {
-                        await SaveAllPoolsToRedis(cancellationToken);
-                        _logger.LogInformation("Saved {count} pools to Redis", elasticLoadCount);
-                    }
                 }
 
-                // before anything is derived from the loaded pools (volumes, aggregated pairs, asset prices)
+                // before anything is derived from the loaded pools (volumes, aggregated pairs, asset prices) and before
+                // they are copied to Redis
                 await PurgeInvalidPoolsAsync(cancellationToken);
+
+                // Save to Redis for future starts
+                if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
+                {
+                    await SaveAllPoolsToRedis(cancellationToken);
+                    _logger.LogInformation("Saved {count} pools to Redis", _poolsCache.Count);
+                }
 
                 _lastLoadAttempt = DateTimeOffset.UtcNow; // throttle from the END of the attempt: a slow load must not make waiters retry at once
                 _isInitialized = true;
@@ -200,8 +202,12 @@ namespace AVMTradeReporter.Repository
                 {
                     if (_redisDatabase != null && _appConfig.Redis.Enabled)
                     {
-                        await _redisDatabase.KeyDeleteAsync(batch.Select(k => (RedisKey)$"{_appConfig.Redis.KeyPrefix}{k}").ToArray());
-                        await _redisDatabase.SetRemoveAsync($"{_appConfig.Redis.KeyPrefix}index", batch.Select(k => (RedisValue)k).ToArray());
+                        // a record is stored as {prefix}{key} and listed in the set {prefix}index: the key "index" is the set
+                        // itself, deleting it would drop the list of every pool (the next start would load a fraction)
+                        var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
+                        var recordKeys = batch.Select(k => $"{_appConfig.Redis.KeyPrefix}{k}").Where(k => k != indexKey).Select(k => (RedisKey)k).ToArray();
+                        if (recordKeys.Length > 0) await _redisDatabase.KeyDeleteAsync(recordKeys);
+                        await _redisDatabase.SetRemoveAsync(indexKey, batch.Select(k => (RedisValue)k).ToArray());
                     }
                 }
                 catch (Exception ex)
@@ -692,6 +698,37 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>
+        /// Whether a trade / liquidity event may be applied to the pool cached under its address
+        /// (<see cref="PoolAddressValidator.GetEventViolation"/>): an "event" of another application that only names this
+        /// pool's address must not touch the pool. False = skip the event.
+        ///
+        /// One case is the stored record's fault, not the event's: the record itself cannot be the pool its label says
+        /// (an application protocol at an address that is not the application's - written through the old reload endpoint
+        /// with a real Tiny pool's address, issue #50) while the event is consistent on its own. Skipping would freeze the
+        /// real pool for good - nothing else corrects a stored application id. Such a record is dropped from the cache
+        /// and <paramref name="pool"/> set to null: the caller then registers the pool from chain like a new one.
+        /// </summary>
+        private bool AcceptEventForPool(ref Pool? pool, DEXProtocol eventProtocol, string eventPoolAddress, ulong eventPoolAppId, string? txId)
+        {
+            if (pool == null) return true;
+            var violation = PoolAddressValidator.GetEventViolation(pool, eventProtocol, eventPoolAddress, eventPoolAppId);
+            if (violation == null) return true;
+
+            if (PoolAddressValidator.GetViolation(pool) != null && PoolAddressValidator.GetViolation(eventProtocol, eventPoolAddress, eventPoolAppId) == null)
+            {
+                _logger.LogWarning("Stored pool {poolAddress} (application {poolAppId}, {protocol}) cannot be that pool and is replaced by the pool of event {txId} (application {eventAppId}, {eventProtocol})",
+                    pool.PoolAddress, pool.PoolAppId, pool.Protocol, txId, eventPoolAppId, eventProtocol);
+                _poolsCache.TryRemove(new KeyValuePair<string, Pool>(pool.PoolAddress, pool));
+                pool = null;
+                return true;
+            }
+
+            // debug: anyone can produce these at will, one per transaction
+            _logger.LogDebug("Skipping pool update from event {txId} for pool {poolAddress}: {violation}", txId, eventPoolAddress, violation);
+            return false;
+        }
+
         public async Task UpdatePoolFromTrade(Trade trade, CancellationToken cancellationToken)
         {
             // Only update from confirmed tradeError refreshing pools
@@ -707,6 +744,10 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(trade.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
+                if (existingPool != null && !AcceptEventForPool(ref existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId, trade.TxId))
+                {
+                    return;
+                }
 
                 // If pool doesn't exist, create a new one from trade data
                 if (existingPool == null)
@@ -726,14 +767,6 @@ namespace AVMTradeReporter.Repository
                     await StorePoolAsync(newPool, true, cancellationToken);
                     _logger.LogInformation("Created new pool from trade: {poolAddress}_{poolAppId}_{protocol}",
                         trade.PoolAddress, trade.PoolAppId, trade.Protocol);
-                    return;
-                }
-
-                // an "event" of another application that only names this pool's address must not touch the pool
-                var tradeViolation = PoolAddressValidator.GetEventViolation(existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId);
-                if (tradeViolation != null)
-                {
-                    _logger.LogWarning("Skipping pool update from trade {txId} for pool {poolAddress}: {violation}", trade.TxId, trade.PoolAddress, tradeViolation);
                     return;
                 }
 
@@ -815,6 +848,10 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(liquidity.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
+                if (existingPool != null && !AcceptEventForPool(ref existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId, liquidity.TxId))
+                {
+                    return;
+                }
 
                 // If pool doesn't exist, create a new one from liquidity data
                 if (existingPool == null)
@@ -834,14 +871,6 @@ namespace AVMTradeReporter.Repository
                     await StorePoolAsync(newPool, true, cancellationToken);
                     _logger.LogInformation("Created new pool from liquidity: {poolAddress}_{poolAppId}_{protocol}",
                         liquidity.PoolAddress, liquidity.PoolAppId, liquidity.Protocol);
-                    return;
-                }
-
-                // an "event" of another application that only names this pool's address must not touch the pool
-                var liquidityViolation = PoolAddressValidator.GetEventViolation(existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId);
-                if (liquidityViolation != null)
-                {
-                    _logger.LogWarning("Skipping pool update from liquidity {txId} for pool {poolAddress}: {violation}", liquidity.TxId, liquidity.PoolAddress, liquidityViolation);
                     return;
                 }
 

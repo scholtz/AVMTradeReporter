@@ -227,12 +227,25 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
-        public async Task Reload_NeverCreatesAPool()
+        public async Task Reload_OfAnApplicationPoolThisPodDoesNotHold_ReadsItFromChain()
         {
-            // a real pool on chain (valid address, matching application) that the indexer has not registered
+            // the address is proven by the application id, so nothing can be stored under a made up key - and a real
+            // pool can be missing from a pod's cache (the Elasticsearch load is capped)
             var (controller, processor) = CreateController(KnownBiatecPool());
 
             var result = await controller.Reload(DEXProtocol.Biatec, OtherAppId, OtherPoolAddress);
+
+            Assert.That(StatusOf(result), Is.EqualTo(200));
+            Assert.That(processor.Calls, Is.EqualTo(new[] { (OtherPoolAddress, OtherAppId) }));
+        }
+
+        [Test]
+        public async Task Reload_NeverCreatesATinyPool()
+        {
+            // nothing proves a Tiny address: any account with local state in any application would become a pool
+            var (controller, processor) = CreateController(KnownBiatecPool());
+
+            var result = await controller.Reload(DEXProtocol.Tiny, TinyValidatorAppId, TinyPoolAddress);
 
             Assert.That(StatusOf(result), Is.EqualTo(404));
             Assert.That(processor.Calls, Is.Empty);
@@ -494,6 +507,7 @@ namespace AVMTradeReporterTests.Security
         {
             var cache = (ConcurrentDictionary<string, PoolModel>)typeof(PoolRepository).GetField("_poolsCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
+            foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
 
         [TestCase(false)]
@@ -535,6 +549,116 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.GetAllPoolAddresses().Where(a => a.StartsWith("junk-", StringComparison.Ordinal)), Is.Empty);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(junk.Select(p => p.PoolAddress)));
             Assert.That(elastic.Requests.Count(r => r.Contains("_delete_by_query")), Is.EqualTo(3), "500 ids per request");
+        }
+
+        [Test]
+        public async Task AStart_NeverDeletesTheRedisPoolIndex_ForARecordNamedLikeIt()
+        {
+            // Redis holds a record as {prefix}{key} and lists the keys in the set {prefix}index. A record with the key
+            // "index" is that set: deleting "its" key would drop the list of every pool.
+            var config = new AppConfiguration();
+            config.Redis.Enabled = true;
+            var prefix = config.Redis.KeyPrefix;
+            var real = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec };
+            var stored = new Dictionary<string, PoolModel>
+            {
+                [BiatecPoolAddress] = real,
+                ["index"] = new() { PoolAddress = "index", PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
+                ["FAKEPOOLWRITE1"] = new() { PoolAddress = "FAKEPOOLWRITE1", PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
+            };
+            var deletedKeys = new List<string>();
+            var removedMembers = new List<string>();
+            var redis = new Mock<StackExchange.Redis.IDatabase>();
+            redis.Setup(r => r.Multiplexer).Returns(new Mock<StackExchange.Redis.IConnectionMultiplexer>().Object);
+            redis.Setup(r => r.KeyExistsAsync(prefix + "index", It.IsAny<StackExchange.Redis.CommandFlags>())).ReturnsAsync(true);
+            redis.Setup(r => r.SetMembersAsync(prefix + "index", It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .ReturnsAsync(stored.Keys.Select(k => (StackExchange.Redis.RedisValue)k).ToArray());
+            redis.Setup(r => r.StringGetAsync(It.IsAny<StackExchange.Redis.RedisKey>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .ReturnsAsync((StackExchange.Redis.RedisKey k, StackExchange.Redis.CommandFlags _) => (StackExchange.Redis.RedisValue)JsonSerializer.Serialize(stored[k.ToString().Substring(prefix.Length)]));
+            redis.Setup(r => r.KeyDeleteAsync(It.IsAny<StackExchange.Redis.RedisKey[]>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .Callback((StackExchange.Redis.RedisKey[] keys, StackExchange.Redis.CommandFlags _) => deletedKeys.AddRange(keys.Select(k => k.ToString())))
+                .ReturnsAsync(1);
+            redis.Setup(r => r.KeyDeleteAsync(It.IsAny<StackExchange.Redis.RedisKey>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .Callback((StackExchange.Redis.RedisKey key, StackExchange.Redis.CommandFlags _) => deletedKeys.Add(key.ToString()))
+                .ReturnsAsync(true);
+            redis.Setup(r => r.SetRemoveAsync(prefix + "index", It.IsAny<StackExchange.Redis.RedisValue[]>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .Callback((StackExchange.Redis.RedisKey _, StackExchange.Redis.RedisValue[] members, StackExchange.Redis.CommandFlags _) => removedMembers.AddRange(members.Select(m => m.ToString())))
+                .ReturnsAsync(2);
+            var options = new OptionsWrapper<AppConfiguration>(config);
+            var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, options, null!, null, null);
+            var repository = new PoolRepository(null!, new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, options, null!, redis.Object, null);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
+            Assert.That(repository.GetCachedPool("index"), Is.Null);
+            Assert.That(repository.GetCachedPool("FAKEPOOLWRITE1"), Is.Null);
+            Assert.That(deletedKeys, Is.EquivalentTo(new[] { prefix + "FAKEPOOLWRITE1" }), "the index set must survive");
+            Assert.That(removedMembers, Is.EquivalentTo(new[] { "index", "FAKEPOOLWRITE1" }));
+        }
+
+        // ---------------------------------------------------------------- the events applied to a stored pool
+
+        private static PoolRepository CreateRepositoryWithoutStores()
+        {
+            var appConfig = new OptionsWrapper<AppConfiguration>(new AppConfiguration());
+            var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, appConfig, null!, null, null);
+            // no pool processor registered: a pool that has to be registered is built from the event alone
+            var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+            return new PoolRepository(null!, new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, appConfig,
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services), null, null);
+        }
+
+        private static AVMTradeReporter.Models.Data.Trade ConfirmedTrade(DEXProtocol protocol, string poolAddress, ulong appId) => new()
+        {
+            TxId = "TX-" + appId,
+            PoolAddress = poolAddress,
+            PoolAppId = appId,
+            Protocol = protocol,
+            TradeState = TxState.Confirmed,
+            Timestamp = DateTimeOffset.UtcNow,
+            A = 1,
+            B = 1_000_000_000_000,
+        };
+
+        [Test]
+        public async Task AnEventOfAForeignApplication_DoesNotTouchThePoolItNames()
+        {
+            var repository = CreateRepositoryWithoutStores();
+            await repository.StorePoolAsync(new PoolModel
+            {
+                PoolAddress = TinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny,
+                AssetIdA = 0, AssetIdB = 31566704, AssetADecimals = 6, AssetBDecimals = 6, A = 500, B = 700, Timestamp = DateTimeOffset.UtcNow.AddMinutes(-10),
+            }, false, CancellationToken.None);
+
+            // [pay -> the Tiny pool][call of an own application with the Tiny swap argument and chosen reserves]
+            await repository.UpdatePoolFromTrade(ConfirmedTrade(DEXProtocol.Tiny, TinyPoolAddress, OtherAppId), CancellationToken.None);
+            await repository.UpdatePoolFromLiquidity(new AVMTradeReporter.Models.Data.Liquidity
+            {
+                TxId = "LIQ", PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny, TxState = TxState.Confirmed,
+                Timestamp = DateTimeOffset.UtcNow, A = 1, B = 1_000_000_000_000,
+            }, CancellationToken.None);
+
+            var stored = repository.GetCachedPool(TinyPoolAddress)!;
+            Assert.That((stored.A, stored.B, stored.PoolAppId, stored.Protocol), Is.EqualTo((500UL, 700UL, TinyValidatorAppId, DEXProtocol.Tiny)));
+        }
+
+        [Test]
+        public async Task AStoredRecordThatCannotBeThatPool_IsReplacedByThePoolOfAGenuineEvent()
+        {
+            // written through the old reload endpoint: the state of Pact application N under a real Tiny pool's address.
+            // The Tiny pool's own events carry the validator id - skipping them would freeze the real pool for good.
+            var repository = CreateRepositoryWithoutStores();
+            await repository.StorePoolAsync(new PoolModel
+            {
+                PoolAddress = SecondTinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Pact,
+                AssetIdA = 0, AssetIdB = 31566704, AssetADecimals = 6, AssetBDecimals = 6, A = 9, B = 9, Timestamp = DateTimeOffset.UtcNow.AddMinutes(-10),
+            }, false, CancellationToken.None);
+
+            await repository.UpdatePoolFromTrade(ConfirmedTrade(DEXProtocol.Tiny, SecondTinyPoolAddress, TinyValidatorAppId), CancellationToken.None);
+
+            var stored = repository.GetCachedPool(SecondTinyPoolAddress)!;
+            Assert.That((stored.PoolAppId, stored.Protocol, stored.A), Is.EqualTo((TinyValidatorAppId, DEXProtocol.Tiny, 1UL)));
         }
 
         // ---------------------------------------------------------------- the events
