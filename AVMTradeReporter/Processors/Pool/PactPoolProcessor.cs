@@ -39,6 +39,8 @@ namespace AVMTradeReporter.Processors.Pool
 
         public async Task<AVMTradeReporter.Models.Data.Pool> LoadPoolAsync(string address, ulong appId)
         {
+            // before any read (and before a load lock is created for the id): a Pact pool lives at its application address
+            PoolAddressValidator.EnsureValid(DEXProtocol.Pact, address, appId);
             var loadLock = _loadLocks.GetOrAdd(appId, _ => new SemaphoreSlim(1, 1));
             await loadLock.WaitAsync();
             try

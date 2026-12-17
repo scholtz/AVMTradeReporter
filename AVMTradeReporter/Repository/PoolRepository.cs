@@ -44,6 +44,9 @@ namespace AVMTradeReporter.Repository
         private DateTimeOffset _lastLoadAttempt = DateTimeOffset.MinValue;
         private static readonly TimeSpan FailedLoadRetryInterval = TimeSpan.FromSeconds(60);
 
+        // Keys the loaders read from Redis / Elasticsearch and that PurgeInvalidPoolsAsync has not checked yet
+        private readonly ConcurrentQueue<string> _keysLoadedFromStores = new();
+
         // Per-pool load locks to prevent duplicate concurrent enrichment
         private static readonly ConcurrentDictionary<string, SemaphoreSlim> _poolLoadSemaphores = new();
 
@@ -104,6 +107,9 @@ namespace AVMTradeReporter.Repository
                     }
                 }
 
+                // before anything is derived from the loaded pools (volumes, aggregated pairs, asset prices)
+                await PurgeInvalidPoolsAsync(cancellationToken);
+
                 _lastLoadAttempt = DateTimeOffset.UtcNow; // throttle from the END of the attempt: a slow load must not make waiters retry at once
                 _isInitialized = true;
                 _logger.LogInformation("PoolRepository initialization completed. Total pools in memory: {count}", _poolsCache.Count);
@@ -126,6 +132,65 @@ namespace AVMTradeReporter.Repository
                 _initializationSemaphore.Release();
             }
         }
+
+        /// <summary>
+        /// Removes the loaded pools whose key cannot be the pool's escrow (<see cref="PoolAddressValidator"/>) from the cache
+        /// and from both stores. Such records were written through the reload endpoint when it took the address from the
+        /// query string (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a
+        /// second time in its pair. Only what the loaders just read from the stores is checked (what the processors add
+        /// later is validated by them). Runs on every start, so a record a pod of the previous version wrote back during a
+        /// rollout is gone after the next one. A store that cannot be reached is logged and never fails the start: the
+        /// record is out of this pod's cache either way.
+        /// </summary>
+        private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
+        {
+            while (_keysLoadedFromStores.TryDequeue(out var key))
+            {
+                if (!_poolsCache.TryGetValue(key, out var pool)) continue;
+                var violation = PoolAddressValidator.GetViolation(pool);
+                if (violation == null) continue;
+
+                _poolsCache.TryRemove(key, out _);
+                _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): {violation}",
+                    PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol, violation);
+
+                try
+                {
+                    if (_redisDatabase != null && _appConfig.Redis.Enabled)
+                    {
+                        await _redisDatabase.KeyDeleteAsync($"{_appConfig.Redis.KeyPrefix}{key}");
+                        await _redisDatabase.SetRemoveAsync($"{_appConfig.Redis.KeyPrefix}index", key);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to remove invalid pool record {poolKey} from Redis", PoolAddressValidator.ForLog(key));
+                }
+                try
+                {
+                    if (_elasticClient != null)
+                    {
+                        await _elasticClient.DeleteAsync<Pool>(key, d => d.Index("pools"), cancellationToken);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (IsDocumentNotFound(ex))
+                {
+                    // not in Elasticsearch (the record came from Redis only, or another pod removed it first)
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to remove invalid pool record {poolKey} from Elasticsearch", PoolAddressValidator.ForLog(key));
+                }
+            }
+        }
+
+        /// <summary>The client is built with ThrowExceptions(): deleting a document that does not exist is thrown as a 404.</summary>
+        private static bool IsDocumentNotFound(Exception ex) =>
+            ex is Elastic.Transport.TransportException transport && transport.ApiCallDetails?.HttpStatusCode == 404;
 
         private SemaphoreSlim GetPoolSemaphore(string poolAddress)
         {
@@ -223,6 +288,7 @@ namespace AVMTradeReporter.Repository
                                 {
                                     var poolId = GeneratePoolId(pool.PoolAddress);
                                     _poolsCache.TryAdd(poolId, pool);
+                                    _keysLoadedFromStores.Enqueue(poolId);
                                     loadedCount++;
                                 }
                             }
@@ -253,6 +319,7 @@ namespace AVMTradeReporter.Repository
                             {
                                 var poolId = GeneratePoolId(pool.PoolAddress);
                                 _poolsCache.TryAdd(poolId, pool);
+                                _keysLoadedFromStores.Enqueue(poolId);
                                 loadedCount++;
                             }
                         }
@@ -294,6 +361,7 @@ namespace AVMTradeReporter.Repository
                     {
                         var poolId = GeneratePoolId(pool.PoolAddress);
                         _poolsCache.TryAdd(poolId, pool);
+                        _keysLoadedFromStores.Enqueue(poolId);
                         loadedCount++;
                     }
 

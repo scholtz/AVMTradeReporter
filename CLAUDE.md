@@ -521,6 +521,30 @@ probe/strategy shape rather than the historical bare
 its `CLAUDE.md` for the cross-repo workflow (backend change → stage deploy →
 regenerate typed client → frontend change).
 
+## A pool is only ever stored under its own escrow address (`PoolAddressValidator`)
+
+Pools are keyed by `PoolAddress` everywhere (cache, Redis, Elasticsearch id, aggregated
+pairs). A pool stored under any other key is a second copy of that pool and counts its
+reserves again in the pair. Until 2026-12-17 `GET /api/pool/reload` handed its `poolAddress`
+query parameter to `IPoolProcessor.LoadPoolAsync`, which stored the application's state under
+whatever string it got; mainnet had six such records (`FAKEPOOLWRITE1`, `a/b`, `../../x`, ...,
+issue #50). `[Authorize]` does not help: any self-signed ARC-14 session passes it, so every
+query parameter of every endpoint is anonymous input.
+
+- **Every `LoadPoolAsync` starts with `PoolAddressValidator.EnsureValid`** - before any algod
+  read or repository lookup. Biatec and Pact pools are applications: the address must be
+  `Address.ForApplication(appId)`. A Tiny pool is a logic signature account, so only the
+  format (valid address, canonical spelling) can be checked. A new pool processor needs the
+  same first line.
+- **The reload endpoint only refreshes a pool the cache already holds, with the application id
+  it is stored with** (404 otherwise). An API call never creates a pool - the indexer does,
+  from chain events.
+- **A start removes loaded records that violate the rule** (`PoolRepository.PurgeInvalidPoolsAsync`:
+  cache, Redis, Elasticsearch), before volumes and aggregated pairs are derived. It only
+  removes on evidence: a stored pool without an application id is kept.
+
+Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
+
 ## Pool scam rating (`Pool.ScamRating`, 0..100)
 
 Every pool write funnels through `PoolRepository.StorePoolAsync`, which calls

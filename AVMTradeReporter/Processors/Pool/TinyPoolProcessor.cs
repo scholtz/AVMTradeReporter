@@ -39,9 +39,11 @@ namespace AVMTradeReporter.Processors.Pool
 
         public async Task<AVMTradeReporter.Models.Data.Pool> LoadPoolAsync(string address, ulong appId)
         {
+            // a Tiny pool is a logic signature account (its state is the local state read below): only the format can be checked
+            PoolAddressValidator.EnsureValid(DEXProtocol.Tiny, address, appId);
             using var cancelationTokenSource = new CancellationTokenSource();
             var pool = await _poolRepository.GetPoolAsync(address, cancelationTokenSource.Token);
-            var app = await _algod.GetApplicationByIDAsync(appId);
+            var app =await _algod.GetApplicationByIDAsync(appId);
             var localStateInfo = await _algod.AccountApplicationInformationAsync(address, appId, null);
 
             var A = localStateInfo.AppLocalState.KeyValue.FirstOrDefault(kv => kv.Key == Base64A);
