@@ -633,8 +633,11 @@ each opened a new hole and were taken out again:
   real Biatec / Pact processors right after the cache is marked initialized, still inside
   the awaited start (`VerifyApplicationPoolsLabelledTinyAsync`; the processors read through
   the repository, so inside the purge they would wait for the initialization running
-  them). A load that succeeds relabels and stores the pool; both refusing on chain's answer
-  removes it; no answer (algod down, timeout, no processor) keeps it for the next start.
+  them). A load that succeeds relabels and stores the pool; both refusing because the
+  application's state lacks a key of their pool (a plain `Exception`, "... is missing")
+  removes it; anything else (algod error or timeout, a failed secondary read, no processor)
+  keeps it in the stores for the next start but out of this pod's cache, so its frozen
+  reserves are in no pair meanwhile.
   The processors' per-application load lock is static: a load hung on algod holds it for
   good (tests use their own application ids for that case). A new network with Tinyman
   needs its validator ids here first, or every Tiny pool of it is refused and purged; the

@@ -335,10 +335,11 @@ namespace AVMTradeReporter.Repository
         /// Decides the Tiny records of non-validator applications that sit at their application's escrow (set aside by
         /// <see cref="PurgeInvalidPoolsAsync"/>, issue #52) with the processors that can tell: the Biatec and the Pact one
         /// load the application's pool from chain. A load that succeeds is a real pool an old event labelled Tiny - the
-        /// processor relabels and stores it. When both refuse on an answer from chain (no such application, not the state
-        /// of their pool: e.g. the mainnet lending-pool router 1385499515, whose own call was stored as a "Tiny pool" at its
-        /// escrow), the record is removed. A load that failed on the way (algod down, timeout, no processor) proves nothing:
-        /// the record is kept and decided at the next start.
+        /// processor relabels and stores it. When both refuse because the application's state lacks a key of their pool
+        /// (e.g. the mainnet lending-pool router 1385499515, whose own call was stored as a "Tiny pool" at its escrow), the
+        /// record is removed. Anything else (algod down, timeout, a failed secondary read, no processor) proves nothing: the
+        /// record stays in the stores for the next start, but is left out of this pod's cache - a Tiny "pool" of a
+        /// non-validator receives no events, its reserves must not sit in a pair meanwhile.
         ///
         /// Runs after the cache is marked initialized - the processors read the cached record through the repository and
         /// would otherwise wait for the very initialization that runs this - but inside it, before volumes and aggregated
@@ -379,14 +380,17 @@ namespace AVMTradeReporter.Repository
                             if (await processor.LoadPoolAsync(r.Key, r.Pool.PoolAppId).WaitAsync(PurgeAlgodReadTimeout, budget.Token) != null)
                                 return (Record: r, IsPool: (bool?)true);
                         }
-                        catch (Exception ex) when (IsNoAnswerFromChain(ex, cancellationToken))
+                        catch (Exception ex) when (IsRefutedByChain(ex))
                         {
-                            undecided = true;
-                        }
-                        catch (Exception ex) when (ex is not OperationCanceledException)
-                        {
-                            // the chain answered, and it is not this protocol's pool
+                            // the application's state lacks a key this protocol's pool has
                             _logger.LogDebug("Application {appId} is no {protocol} pool: {error}", r.Pool.PoolAppId, protocol, ex.Message);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                        {
+                            // anything else - algod error or timeout, a failed secondary read (box listing, tick box, config
+                            // application) - proves nothing
+                            _logger.LogDebug("Application {appId} could not be read as a {protocol} pool: {error}", r.Pool.PoolAppId, protocol, ex.Message);
+                            undecided = true;
                         }
                     }
                     return (Record: r, IsPool: undecided ? (bool?)null : false);
@@ -405,24 +409,27 @@ namespace AVMTradeReporter.Repository
                 {
                     removals.Add((r.Key, r.Pool, $"application {r.Pool.PoolAppId} is not a Tinyman validator, nor a Biatec or Pact pool at its escrow"));
                 }
+                else if (isPool == true)
+                {
+                    _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}) had an old Tiny label: relabelled from chain", r.Key, r.Pool.PoolAppId);
+                }
                 else
                 {
-                    _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, Tiny) is kept: {why}", r.Key, r.Pool.PoolAppId,
-                        isPool == true ? "it is an application pool with an old Tiny label - relabelled from chain" : "no processor could tell in time whether it is a pool");
+                    // not served by this pod (no reserves of a Tiny "pool" of a non-validator in any pair, price or TVL), but
+                    // kept in the stores: the next start decides it, and if it is a real pool its next event registers it
+                    _poolsCache.TryRemove(new KeyValuePair<string, Pool>(r.Key, r.Pool));
+                    _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, Tiny) is left out of the cache: no processor could tell in time whether it is a pool", r.Key, r.Pool.PoolAppId);
                 }
             }
             await RemovePoolRecordsAsync(removals, cancellationToken);
         }
 
-        /// <summary>A failure on the way to the chain's answer (not an answer that refutes the pool): proves nothing.</summary>
-        private static bool IsNoAnswerFromChain(Exception ex, CancellationToken cancellationToken) => ex switch
-        {
-            TimeoutException => true,
-            OperationCanceledException => !cancellationToken.IsCancellationRequested,
-            HttpRequestException => true,
-            Algorand.ApiException api => api.StatusCode != 404 && api.StatusCode != 400,
-            _ => false,
-        };
+        /// <summary>
+        /// The chain's answer refutes the pool: the processors throw a plain <see cref="Exception"/> ("... is missing in
+        /// global params") when the application's state lacks a key of their pool. Nothing else counts - an algod error, a
+        /// timeout, a failed secondary read are no answer.
+        /// </summary>
+        private static bool IsRefutedByChain(Exception ex) => ex.GetType() == typeof(Exception);
 
         /// <summary>
         /// Whether <paramref name="address"/> holds the local state of a Tiny pool in <paramref name="appId"/>: true / false

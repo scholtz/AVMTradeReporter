@@ -557,7 +557,7 @@ namespace AVMTradeReporterTests.Security
                             ["clear-state-program"] = "CoEBQw==",
                             // the state of a classic Pact pool (PactPoolProcessor), or a few pool-like keys
                             ["global-state"] = PartialApplicationPools.Contains(appId)
-                                ? new[] { "A", "B", "bc", "ab", "bb", "lp" }.Select(Key).ToArray()
+                                ? new[] { "A", "B", "ab", "bb", "lp" }.Select(Key).ToArray()
                                 : new[] { "A", "B", "L", "LTID", "FEE_BPS" }.Select(Key).Append(configKey).ToArray(),
                         },
                     });
@@ -1225,6 +1225,8 @@ namespace AVMTradeReporterTests.Security
             // deployed by somebody else - testnet application 771952088): no evidence, the application is not a validator
             var algod = new LocalStateAlgod();
             algod.TinyPools.Add((TinyPoolAddress, OtherAppId));
+            // the forger's application exists, and its state is no Biatec / Pact pool's (like the router 1385499515)
+            algod.PartialApplicationPools.Add(OtherAppId);
             var repository = CreateRepository(elastic.CreateClient(), algod);
 
             await repository.InitializeAsync(CancellationToken.None);
@@ -1261,7 +1263,7 @@ namespace AVMTradeReporterTests.Security
         [TestCase(true, false)]
         [TestCase(false, false)]
         [TestCase(false, true)]
-        public async Task AStart_KeepsATinyRecordAtItsApplicationsEscrow_WhenNoProcessorCanTell(bool algodFails, bool algodHangs)
+        public async Task AStart_KeepsATinyRecordAtItsApplicationsEscrowInTheStores_WhenNoProcessorCanTell(bool algodFails, bool algodHangs)
         {
             // algod down, algod hanging, or no processor at all: no evidence, no delete. An application of its own: a hung
             // load holds the processor's (static) load lock of the application for good
@@ -1274,8 +1276,9 @@ namespace AVMTradeReporterTests.Security
 
             await repository.InitializeAsync(CancellationToken.None);
 
-            Assert.That(repository.GetCachedPool(escrow), Is.Not.Null);
+            // kept in the stores for the next start, but no longer served: its reserves are in no pair meanwhile
             Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(escrow), Is.Null);
         }
 
         [Test]
