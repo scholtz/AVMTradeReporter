@@ -97,6 +97,8 @@ namespace AVMTradeReporter
             var appConfig = builder.Configuration.GetSection("AppConfiguration").Get<AppConfiguration>();
             // before anything loads or judges a pool: the startup purge and every Tiny event check use this list
             AVMTradeReporter.Processors.Pool.TinymanValidators.Configure(appConfig?.GenesisId ?? new AppConfiguration().GenesisId, appConfig?.TinymanValidatorAppIds);
+            // a wrong list refuses (and the start purges) every Tiny pool of the network: say which one is in force
+            Console.WriteLine($"Tinyman validators for {appConfig?.GenesisId ?? new AppConfiguration().GenesisId}: [{string.Join(", ", AVMTradeReporter.Processors.Pool.TinymanValidators.AppIds.Order())}]{(appConfig?.TinymanValidatorAppIds != null ? " (configured)" : "")}");
             if (appConfig?.Redis?.Enabled == true)
             {
                 builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>

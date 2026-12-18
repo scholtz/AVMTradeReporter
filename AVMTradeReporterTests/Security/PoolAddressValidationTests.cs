@@ -1171,10 +1171,10 @@ namespace AVMTradeReporterTests.Security
         public async Task AStart_RemovesTinyRecordsOfApplicationsThatAreNotTinymanValidators()
         {
             var forged = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            // the same at the escrow of the forger's application - the receiver of the deposit of [pay -> escrow][call "swap"]
+            var forgedAtEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
             var real = new PoolModel { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny };
-            // an application pool at its own escrow carrying the Tiny label: the periodic refresh relabels it
-            var mislabelledBiatec = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Tiny };
-            using var elastic = new FakeElastic(new[] { forged, real, mislabelledBiatec });
+            using var elastic = new FakeElastic(new[] { forged, forgedAtEscrow, real });
             // algod even shows Tiny pool state at the forged address in its application (a copy of the validator program
             // deployed by somebody else - testnet application 771952088): no evidence, the application is not a validator
             var algod = new LocalStateAlgod();
@@ -1184,10 +1184,34 @@ namespace AVMTradeReporterTests.Security
             await repository.InitializeAsync(CancellationToken.None);
 
             Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Null);
-            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress }));
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress, OtherPoolAddress }));
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
-            Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
             Assert.That(algod.Paths, Is.Empty, "the verdict needs no algod read");
+        }
+
+        [Test]
+        public async Task AStart_StillNeedsAlgodsEvidence_ForARecordOfAnotherLabel()
+        {
+            // the validator list only decides about Tiny labelled records: a Pact labelled record at a foreign address is
+            // judged by algod as before, so a validator missing from the list costs no such record
+            try
+            {
+                TinymanValidators.Configure("voimain-v1.0", null);
+                using var elastic = new FakeElastic(new[] { MislabelledTinyPool() });
+                var algod = new LocalStateAlgod();
+                algod.TinyPools.Add((SecondTinyPoolAddress, TinyValidatorAppId));
+                var repository = CreateRepository(elastic.CreateClient(), algod);
+
+                await repository.InitializeAsync(CancellationToken.None);
+
+                Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
+                Assert.That(elastic.DeletedIds, Is.Empty);
+            }
+            finally
+            {
+                TinymanValidators.Configure("mainnet-v1.0", null);
+            }
         }
     }
 }
