@@ -628,7 +628,7 @@ each opened a new hole and were taken out again:
   carrying the Tiny label, which the refresh relabels. A new network with Tinyman needs its
   validator ids here first, or every Tiny pool of it is refused and purged.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
-  address, so the address check passes; only the scam rating stands against those.
+  address, so the address check passes; only the scam rating stands against those (issue #59).
 
 Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
 

@@ -701,6 +701,14 @@ namespace AVMTradeReporter.Services.CoinGecko
                     return true;
                 }
             }
+            catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex) when (protocol == DEXProtocol.Tiny && !AVMTradeReporter.Processors.Pool.TinymanValidators.IsValidator(appId))
+            {
+                // about the application, not this event (issue #52): no event of it is ever a pool's, give it up at once
+                _eventsCache.Remove(triedKey);
+                _eventsCache.Set(attemptsKey, Math.Max(0, _config.UnknownPoolLoadAttempts), new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
+                _logger.LogWarning("CoinGecko: the events of application {appId} are skipped - {violation}", appId, ex.Message);
+                return false;
+            }
             catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
             {
                 // not transient, and about this event's address only (Biatec / Pact addresses are derived above, so this is
