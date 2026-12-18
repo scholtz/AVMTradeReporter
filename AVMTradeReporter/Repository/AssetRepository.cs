@@ -1,4 +1,4 @@
-﻿using Algorand.Algod;
+using Algorand.Algod;
 using Algorand.KMD;
 using AVMTradeReporter.Model.Data;
 using AVMTradeReporter.Models.Data;
@@ -440,6 +440,7 @@ namespace AVMTradeReporter.Repository
             if (_elasticClient == null) return Array.Empty<AssetSnapshot>();
             // The hydration runs once per start (InitializeAsync does not retry it) and a whole-index read is several requests
             // (issue #53): a blip on one of them must not leave the pod without a token list. Bounded: the start awaits it.
+            var started = System.Diagnostics.Stopwatch.StartNew();
             for (var attempt = 1; ; attempt++)
             {
                 try
@@ -457,7 +458,7 @@ namespace AVMTradeReporter.Repository
                     _logger.LogWarning("Elasticsearch has no '{index}' index yet - no asset snapshot to hydrate", AssetsIndexName);
                     return Array.Empty<AssetSnapshot>();
                 }
-                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && attempt <= SnapshotLoadRetryDelays.Count)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && attempt <= SnapshotLoadRetryDelays.Count && started.Elapsed < ElasticIndexReader.StartupRetryBudget)
                 {
                     _logger.LogWarning(ex, "Reading the asset snapshots failed (attempt {attempt}) - trying again", attempt);
                     await Task.Delay(SnapshotLoadRetryDelays[attempt - 1], cancellationToken);

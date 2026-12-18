@@ -1,4 +1,4 @@
-﻿using AVMTradeReporter.Hubs;
+using AVMTradeReporter.Hubs;
 using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Model.Data;
 using AVMTradeReporter.Models.Data;
@@ -553,6 +553,7 @@ namespace AVMTradeReporter.Repository
                 // read again a bounded number of times right here (the start awaits it), because a failed load would let
                 // the pod open its port without pools and retry only lazily, FailedLoadRetryInterval later (HA rule).
                 List<Elastic.Clients.Elasticsearch.Core.Search.Hit<Pool>> hits;
+                var started = System.Diagnostics.Stopwatch.StartNew();
                 for (var attempt = 1; ; attempt++)
                 {
                     try
@@ -561,7 +562,7 @@ namespace AVMTradeReporter.Repository
                             onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
                         break;
                     }
-                    catch (Exception ex) when (!ElasticErrors.IsIndexNotFound(ex, "pools") && !cancellationToken.IsCancellationRequested && attempt <= PoolLoadRetryDelays.Count)
+                    catch (Exception ex) when (!ElasticErrors.IsIndexNotFound(ex, "pools") && !cancellationToken.IsCancellationRequested && attempt <= PoolLoadRetryDelays.Count && started.Elapsed < ElasticIndexReader.StartupRetryBudget)
                     {
                         _logger.LogWarning(ex, "Reading the pools from Elasticsearch failed (attempt {attempt}) - trying again", attempt);
                         await Task.Delay(PoolLoadRetryDelays[attempt - 1], cancellationToken);

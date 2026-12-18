@@ -49,6 +49,8 @@ namespace AVMTradeReporterTests.Repository
             public ConcurrentQueue<string> SearchBodies { get; } = new();
             /// <summary>The point-in-time page (1-based) answered with a 503.</summary>
             public int? FailingPage { get; set; }
+            /// <summary>Closing the point in time hangs (an overloaded node): never answered while the test runs.</summary>
+            public bool HangOnClose { get; set; }
             /// <summary>Every point-in-time page from this one (1-based) on is answered with a 503.</summary>
             public int? FailingFromPage { get; set; }
             /// <summary>The point-in-time page (1-based) answered 200 with one failed shard and half of its documents.</summary>
@@ -150,6 +152,12 @@ namespace AVMTradeReporterTests.Repository
                         body = JsonSerializer.Serialize(new Dictionary<string, object> { ["id"] = "pit-" + Interlocked.Increment(ref _pitGeneration) });
                     }
                 }
+                else if (method == "DELETE" && path == "/_pit" && HangOnClose)
+                {
+                    // never answered: the serve loop goes on with the next request
+                    _ = Task.Delay(TimeSpan.FromMinutes(2)).ContinueWith(_ => { try { ctx.Response.Abort(); } catch { } });
+                    return;
+                }
                 else if (method == "DELETE" && path == "/_pit")
                 {
                     using var closed = JsonDocument.Parse(await ReadBodyAsync(ctx.Request));
@@ -249,6 +257,19 @@ namespace AVMTradeReporterTests.Repository
             // opened as pit-1; every page answer carries a new id that the next request must send
             Assert.That(elastic.PitIdsSearched, Is.EqualTo(new[] { "pit-1", "pit-2", "pit-3" }));
             Assert.That(elastic.PitIdsClosed, Is.EqualTo(new[] { "pit-4" }));
+        }
+
+        [Test]
+        public async Task ReadAll_AHangingClose_DoesNotHoldTheStart()
+        {
+            // the start awaits the read: closing the point in time is best effort and short, not the request timeout
+            using var elastic = new PagingElastic("docs", Docs(25)) { HangOnClose = true };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+
+            var hits = await ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, pageSize: 10);
+
+            Assert.That(hits, Has.Count.EqualTo(25));
+            Assert.That(watch.Elapsed, Is.LessThan(TimeSpan.FromSeconds(15)));
         }
 
         [Test]

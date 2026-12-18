@@ -18,6 +18,15 @@ namespace AVMTradeReporter.Repository
 
         private static readonly Duration KeepAlive = "2m";
 
+        private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// A failed whole-index read of an awaited start is read again only while less than this has passed since its first
+        /// attempt: a blip is retried, a cluster that hangs (each request waits the client's request timeout) is not -
+        /// the start must stay within its startupProbe budget (CLAUDE.md, HA deploys).
+        /// </summary>
+        public static readonly TimeSpan StartupRetryBudget = TimeSpan.FromSeconds(30);
+
         /// <summary>
         /// All hits of <paramref name="index"/>. A failure is thrown (Program.cs builds the client with ThrowExceptions()), a
         /// missing index included, so callers keep their own handling of it - and a cache whose load failed is loaded again
@@ -93,9 +102,11 @@ namespace AVMTradeReporter.Repository
             {
                 try
                 {
-                    // best effort: an unclosed point in time expires after KeepAlive anyway
+                    // best effort and short: an unclosed point in time expires after KeepAlive anyway, and a hanging
+                    // cluster must not add the client's whole request timeout to an awaited start
                     var toClose = pitId;
-                    await client.ClosePointInTimeAsync(c => c.Id(toClose), CancellationToken.None);
+                    using var closeTimeout = new CancellationTokenSource(CloseTimeout);
+                    await client.ClosePointInTimeAsync(c => c.Id(toClose), closeTimeout.Token);
                 }
                 catch
                 {
