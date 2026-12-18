@@ -518,9 +518,9 @@ namespace AVMTradeReporterTests.Security
         private sealed class LocalStateAlgod : HttpMessageHandler
         {
             public HashSet<(string Address, ulong AppId)> TinyPools { get; } = new();
-            /// <summary>Applications whose global state is that of a Biatec pool (GET /v2/applications/{id}).</summary>
+            /// <summary>Applications whose global state is that of a classic Pact pool of ALGO/USDC (GET /v2/applications/{id}).</summary>
             public HashSet<ulong> ApplicationPools { get; } = new();
-            /// <summary>Applications with only a few of the keys of a Biatec pool.</summary>
+            /// <summary>Applications with a few pool-like global keys only (a look-alike no processor can load).</summary>
             public HashSet<ulong> PartialApplicationPools { get; } = new();
             public bool Fail { get; set; }
             public ConcurrentQueue<string> Paths { get; } = new();
@@ -536,7 +536,16 @@ namespace AVMTradeReporterTests.Security
                     static Dictionary<string, object> Key(string key) => new()
                     {
                         ["key"] = Convert.ToBase64String(Encoding.ASCII.GetBytes(key)),
-                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = 1, ["bytes"] = "" },
+                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = 1000, ["bytes"] = "" },
+                    };
+                    // CONFIG: asset A (ALGO), asset B (USDC), fee - big endian
+                    var config = new byte[24];
+                    BitConverter.GetBytes(31566704UL).Reverse().ToArray().CopyTo(config, 8);
+                    BitConverter.GetBytes(30UL).Reverse().ToArray().CopyTo(config, 16);
+                    var configKey = new Dictionary<string, object>
+                    {
+                        ["key"] = Convert.ToBase64String(Encoding.ASCII.GetBytes("CONFIG")),
+                        ["value"] = new Dictionary<string, object> { ["type"] = 1, ["uint"] = 0, ["bytes"] = Convert.ToBase64String(config) },
                     };
                     return Respond(HttpStatusCode.OK, new Dictionary<string, object>
                     {
@@ -546,10 +555,10 @@ namespace AVMTradeReporterTests.Security
                             ["creator"] = TinyPoolAddress,
                             ["approval-program"] = "CoEBQw==",
                             ["clear-state-program"] = "CoEBQw==",
-                            // the keys of a Biatec pool (BiatecPoolProcessor), or a few of them
-                            ["global-state"] = (PartialApplicationPools.Contains(appId)
-                                ? new[] { "bc", "ab", "bb", "lp" }
-                                : new[] { "bc", "scale", "a", "ab", "b", "bb", "lp", "L", "f", "c", "pMin", "pMax" }).Select(Key).ToArray(),
+                            // the state of a classic Pact pool (PactPoolProcessor), or a few pool-like keys
+                            ["global-state"] = PartialApplicationPools.Contains(appId)
+                                ? new[] { "A", "B", "bc", "ab", "bb", "lp" }.Select(Key).ToArray()
+                                : new[] { "A", "B", "L", "LTID", "FEE_BPS" }.Select(Key).Append(configKey).ToArray(),
                         },
                     });
                 }
@@ -579,18 +588,27 @@ namespace AVMTradeReporterTests.Security
                 Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") });
         }
 
-        private static PoolRepository CreateRepository(ElasticsearchClient client, HttpMessageHandler? algod = null)
+        private static PoolRepository CreateRepository(ElasticsearchClient client, HttpMessageHandler? algod = null, bool withProcessors = true)
         {
             var logger = new LoggerFactory().CreateLogger<PoolRepository>();
             var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, Options.Create(new AppConfiguration()), null!, null, null);
             IServiceProvider services = null!;
+            PoolRepository? repository = null;
             if (algod != null)
             {
                 var collection = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
-                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<IDefaultApi>(collection, new DefaultApi(new HttpClient(algod) { BaseAddress = new Uri("http://algod.test") }));
+                var api = new DefaultApi(new HttpClient(algod) { BaseAddress = new Uri("http://algod.test") });
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<IDefaultApi>(collection, api);
+                if (withProcessors)
+                {
+                    // the real processors over the same algod, reading and storing through this repository
+                    Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(collection, _ => new BiatecPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<BiatecPoolProcessor>(), new MockAssetRepository()));
+                    Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(collection, _ => new PactPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<PactPoolProcessor>(), new MockAssetRepository()));
+                }
                 services = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(collection);
             }
-            return new PoolRepository(client, logger, null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), services, null, null);
+            repository = new PoolRepository(client, logger, null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), services, null, null);
+            return repository;
         }
 
         /// <summary>The pool cache is static: nothing of these tests may stay behind for the other test classes.</summary>
@@ -601,6 +619,7 @@ namespace AVMTradeReporterTests.Security
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
             cache.TryRemove(TinyPoolAddress, out _);
             for (ulong i = 0; i < 20; i++) cache.TryRemove(Address.ForApplication(5_000_000 + i).EncodeAsString(), out _);
+            for (ulong i = 0; i < 4; i++) cache.TryRemove(Address.ForApplication(5_000_100 + i).EncodeAsString(), out _);
             foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
 
@@ -1214,36 +1233,56 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress, OtherPoolAddress }));
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
-            // the forged record at a foreign address needs no read; the one at the escrow: is the application a pool?
-            Assert.That(algod.Paths, Is.EquivalentTo(new[] { $"/v2/applications/{OtherAppId}" }));
+            // the forged record at a foreign address needs no read; the one at the escrow: can a processor load the pool?
+            Assert.That(algod.Paths.Distinct(), Is.EquivalentTo(new[] { $"/v2/applications/{OtherAppId}" }));
         }
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public async Task AStart_KeepsAnApplicationPoolWithTheTinyLabel_WhenAlgodShowsItsPoolState(bool algodFails)
+        [Test]
+        public async Task AStart_RelabelsAnApplicationPoolWithTheTinyLabel_FromWhatItsProcessorLoads()
         {
-            // a real Biatec pool at its own escrow that an old event or refresh labelled Tiny: the refresh relabels it.
-            // Kept as well when algod cannot tell (no evidence, no delete)
-            var mislabelled = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Tiny };
+            // a real Pact pool at its own escrow that an old event labelled Tiny: the Pact processor loads it, relabels it
+            // and stores it - the Tiny processor refuses it, so nothing else would ever refresh it
+            var mislabelled = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
             using var elastic = new FakeElastic(new[] { mislabelled });
-            var algod = new LocalStateAlgod { Fail = algodFails };
-            algod.ApplicationPools.Add(BiatecAppId);
+            var algod = new LocalStateAlgod();
+            algod.ApplicationPools.Add(OtherAppId);
             var repository = CreateRepository(elastic.CreateClient(), algod);
 
             await repository.InitializeAsync(CancellationToken.None);
 
-            Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
+            var pool = repository.GetCachedPool(OtherPoolAddress);
+            Assert.That(pool, Is.Not.Null);
             Assert.That(elastic.DeletedIds, Is.Empty);
-            // relabelled on evidence, so the Biatec processor refreshes it (the Tiny one refuses it, the Pact one cannot
-            // read it); without evidence, left as it is
-            Assert.That(repository.GetCachedPool(BiatecPoolAddress)!.Protocol, Is.EqualTo(algodFails ? DEXProtocol.Tiny : DEXProtocol.Biatec));
+            Assert.That((pool!.Protocol, pool.AssetIdA, pool.AssetIdB), Is.EqualTo((DEXProtocol.Pact, 0UL, 31566704UL)));
+            // the new label is stored, not only cached
+            Assert.That(elastic.Requests.Where(r => r.Contains(OtherPoolAddress) && !r.Contains("_search") && !r.Contains("_pit")), Is.Not.Empty, "requests: " + string.Join(" | ", elastic.Requests));
+        }
+
+        [TestCase(true, false)]
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        public async Task AStart_KeepsATinyRecordAtItsApplicationsEscrow_WhenNoProcessorCanTell(bool algodFails, bool algodHangs)
+        {
+            // algod down, algod hanging, or no processor at all: no evidence, no delete. An application of its own: a hung
+            // load holds the processor's (static) load lock of the application for good
+            var appId = 5_000_100 + (ulong)(algodFails ? 1 : 0) + (ulong)(algodHangs ? 2 : 0);
+            var escrow = Address.ForApplication(appId).EncodeAsString();
+            var record = new PoolModel { PoolAddress = escrow, PoolAppId = appId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { record });
+            HttpMessageHandler algod = algodHangs ? new HangingAlgod() : new LocalStateAlgod { Fail = algodFails };
+            var repository = CreateRepository(elastic.CreateClient(), algod, withProcessors: algodFails || algodHangs);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(escrow), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
         }
 
         [Test]
         public async Task AStart_RemovesATinyRecordAtItsApplicationsEscrow_WithoutTheFullStateOfAnApplicationPool()
         {
-            // a forged swap [pay -> escrow(X)][call X "swap"] stored a Tiny record at the escrow of X; a few pool-like
-            // global keys in X are no Biatec / Pact pool the processor could ever refresh
+            // a forged swap [pay -> escrow(X)][call X "swap"] stored a Tiny record at the escrow of X (mainnet: the router
+            // 1385499515); a few pool-like global keys in X are no Biatec / Pact pool a processor can load
             var forgedAtEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
             using var elastic = new FakeElastic(new[] { forgedAtEscrow });
             var algod = new LocalStateAlgod();

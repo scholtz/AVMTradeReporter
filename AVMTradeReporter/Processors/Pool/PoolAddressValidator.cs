@@ -58,7 +58,8 @@ namespace AVMTradeReporter.Processors.Pool
         /// Why a stored pool does not look like the pool its label says, or null. Not by itself a reason to delete it: the
         /// protocol label of a stored pool is not evidence (an event or a fallback refresh may have relabelled a real Tiny
         /// pool "Pact"), so a start removes such a record only on algod's evidence - except a Tiny record of an application
-        /// that is not a Tinyman validator, which no evidence can make a pool (issue #52, PoolRepository.PurgeInvalidPoolsAsync).
+        /// that is not a Tinyman validator, which Tiny state cannot make a pool (issue #52): it is removed, unless it sits at
+        /// its application's escrow and the Biatec / Pact processor loads it (PoolRepository.PurgeInvalidPoolsAsync).
         /// </summary>
         public static string? GetViolation(AVMTradeReporter.Models.Data.Pool pool)
         {

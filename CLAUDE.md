@@ -628,12 +628,17 @@ each opened a new hole and were taken out again:
   record of another application, and a Pact / Biatec-labelled record at a foreign address
   whose application is no validator, are removed without an algod read. One exception: a
   Tiny-labelled record at the escrow of its own application - the deposit receiver of a
-  forged swap, or a real Pact / Biatec pool an old event labelled Tiny - is kept when algod
-  shows the application holds every global key the Biatec or Pact processor requires, and
-  relabelled in the cache to that protocol so its processor refreshes it (the Tiny one
-  refuses it, the Pact one cannot read a Biatec pool); kept as it is when algod cannot tell.
-  An application with all those keys is a look-alike, issue #59. A new network with Tinyman needs its validator ids here first, or every Tiny
-  pool of it is refused and purged; the start prints the list in force.
+  forged swap (mainnet: OGB5PTID... is the escrow of the lending-pool router 1385499515), or
+  a real Pact / Biatec pool an old event labelled Tiny - is set aside and decided by the
+  real Biatec / Pact processors right after the cache is marked initialized, still inside
+  the awaited start (`VerifyApplicationPoolsLabelledTinyAsync`; the processors read through
+  the repository, so inside the purge they would wait for the initialization running
+  them). A load that succeeds relabels and stores the pool; both refusing on chain's answer
+  removes it; no answer (algod down, timeout, no processor) keeps it for the next start.
+  The processors' per-application load lock is static: a load hung on algod holds it for
+  good (tests use their own application ids for that case). A new network with Tinyman
+  needs its validator ids here first, or every Tiny pool of it is refused and purged; the
+  start prints the list in force.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
   address, so the address check passes; only the scam rating stands against those (issue #59).
 
