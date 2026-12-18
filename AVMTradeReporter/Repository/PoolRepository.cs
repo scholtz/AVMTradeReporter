@@ -600,22 +600,34 @@ namespace AVMTradeReporter.Repository
 
             try
             {
+                // each pool on its own: one failed write must not keep the others out of the index
+                var written = new ConcurrentBag<string>();
+                var failed = 0;
                 var tasks = _poolsCache.Values.Select(async pool =>
                 {
-                    var poolId = GeneratePoolId(pool.PoolAddress);
-                    var redisKey = $"{_appConfig.Redis.KeyPrefix}{poolId}";
-                    var poolJson = JsonSerializer.Serialize(pool);
-                    await _redisDatabase.StringSetAsync(redisKey, poolJson);
+                    try
+                    {
+                        var poolId = GeneratePoolId(pool.PoolAddress);
+                        var redisKey = $"{_appConfig.Redis.KeyPrefix}{poolId}";
+                        var poolJson = JsonSerializer.Serialize(pool);
+                        await _redisDatabase.StringSetAsync(redisKey, poolJson);
+                        written.Add(poolId);
+                    }
+                    catch (Exception)
+                    {
+                        Interlocked.Increment(ref failed);
+                    }
                 });
 
                 await Task.WhenAll(tasks);
+                if (failed > 0) _logger.LogError("Failed to save {failed} of {count} pools to Redis", failed, _poolsCache.Count);
+                // only what was written is listed: an index entry without a record would just be skipped at load
+                await RebuildRedisIndexAsync(written);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to save pools to Redis");
-                return;
             }
-            await RebuildRedisIndexAsync();
         }
 
         /// <summary>
@@ -625,18 +637,19 @@ namespace AVMTradeReporter.Repository
         /// Only an index that is no set (<see cref="_redisIndexNeedsRebuild"/>) is replaced, by RENAME; while it is no
         /// set no other pod can have added to it. A reader never sees a partial index. True when the index was written.
         /// </summary>
-        private async Task<bool> RebuildRedisIndexAsync()
+        private async Task<bool> RebuildRedisIndexAsync(IEnumerable<string>? members = null)
         {
+            var list = (members ?? _poolsCache.Keys).ToList();
             if (_redisDatabase == null || !_appConfig.Redis.Enabled) return false;
             var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
             var tempKey = $"{_appConfig.Redis.KeyPrefix}index-rebuild-{Guid.NewGuid():N}";
             try
             {
-                foreach (var batch in _poolsCache.Keys.Chunk(PurgeBatchSize))
+                if (list.Count == 0) return false;
+                foreach (var batch in list.Chunk(PurgeBatchSize))
                 {
                     await _redisDatabase.SetAddAsync(tempKey, batch.Select(k => (RedisValue)k).ToArray());
                 }
-                if (_poolsCache.IsEmpty) return false;
                 if (_redisIndexNeedsRebuild)
                 {
                     await _redisDatabase.KeyRenameAsync(tempKey, indexKey);

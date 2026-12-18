@@ -129,6 +129,8 @@ namespace AVMTradeReporterTests.Security
         public void AKeyInALogLine_CannotForgeALine()
         {
             Assert.That(PoolAddressValidator.ForLog("a\r\nERROR forged"), Is.EqualTo("a??ERROR forged"));
+            Assert.That(PoolAddressValidator.ForLog("x\u2028ERROR\u2029forged\u0085"), Is.EqualTo("x?ERROR?forged?"));
+            Assert.That(PoolAddressValidator.ForLog(BiatecPoolAddress), Is.EqualTo(BiatecPoolAddress));
             Assert.That(PoolAddressValidator.ForLog(new string('x', 500)).Length, Is.LessThan(100));
             Assert.That(PoolAddressValidator.ForLog(null), Is.EqualTo("(null)"));
         }
@@ -783,6 +785,41 @@ namespace AVMTradeReporterTests.Security
             redis.Verify(r => r.KeyRenameAsync(It.IsAny<StackExchange.Redis.RedisKey>(), indexKey, It.IsAny<StackExchange.Redis.When>(), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Never);
             redis.Verify(r => r.SetCombineAndStoreAsync(StackExchange.Redis.SetOperation.Union, indexKey, indexKey,
                 It.Is<StackExchange.Redis.RedisKey>(k => k.ToString().StartsWith(indexKey + "-rebuild-")), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Once);
+        }
+
+        [Test]
+        public async Task AStart_FromElasticsearch_ListsEveryPoolItWrote_EvenWhenSomeWritesFail()
+        {
+            var config = new AppConfiguration();
+            config.Redis.Enabled = true;
+            var prefix = config.Redis.KeyPrefix;
+            var indexKey = prefix + "index";
+            var failing = Address.ForApplication(6_000_001).EncodeAsString();
+            var pools = new[]
+            {
+                new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
+                new PoolModel { PoolAddress = failing, PoolAppId = 6_000_001, Protocol = DEXProtocol.Biatec },
+            };
+            var indexed = new List<string>();
+            var redis = new Mock<StackExchange.Redis.IDatabase>();
+            redis.Setup(r => r.Multiplexer).Returns(new Mock<StackExchange.Redis.IConnectionMultiplexer>().Object);
+            redis.Setup(r => r.KeyTypeAsync(indexKey, It.IsAny<StackExchange.Redis.CommandFlags>())).ReturnsAsync(StackExchange.Redis.RedisType.None);
+            redis.Setup(r => r.KeyExistsAsync(indexKey, It.IsAny<StackExchange.Redis.CommandFlags>())).ThrowsAsync(new TimeoutException("redis"));
+            redis.Setup(r => r.StringSetAsync(It.Is<StackExchange.Redis.RedisKey>(k => k == prefix + failing), It.IsAny<StackExchange.Redis.RedisValue>(),
+                It.IsAny<StackExchange.Redis.Expiration>(), It.IsAny<StackExchange.Redis.ValueCondition>(), It.IsAny<StackExchange.Redis.CommandFlags>())).ThrowsAsync(new TimeoutException("one write"));
+            redis.Setup(r => r.SetAddAsync(It.IsAny<StackExchange.Redis.RedisKey>(), It.IsAny<StackExchange.Redis.RedisValue[]>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .Callback((StackExchange.Redis.RedisKey _, StackExchange.Redis.RedisValue[] v, StackExchange.Redis.CommandFlags _) => indexed.AddRange(v.Select(x => x.ToString())))
+                .ReturnsAsync(1);
+            var options = new OptionsWrapper<AppConfiguration>(config);
+            var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, options, null!, null, null);
+            using var elastic = new FakeElastic(pools);
+            var repository = new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, options, null!, redis.Object, null);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(indexed, Has.Member(BiatecPoolAddress), "the pools that were written are listed");
+            Assert.That(indexed, Has.No.Member(failing), "an entry without a record would only be skipped at load");
+            ((System.Collections.Concurrent.ConcurrentDictionary<string, PoolModel>)typeof(PoolRepository).GetField("_poolsCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!).TryRemove(failing, out _);
         }
 
         [Test]

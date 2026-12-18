@@ -91,14 +91,15 @@ namespace AVMTradeReporter.Processors.Pool
         }
 
         /// <summary>
-        /// A stored key for a log line: the key of an invalid record is arbitrary caller input, so control characters are
-        /// replaced (no forged log lines) and the length is capped.
+        /// A stored key for a log line: the key of an invalid record is arbitrary caller input, so everything but printable
+        /// ASCII is replaced - control characters and also U+2028 / U+2029, which some viewers break lines on (no forged
+        /// log lines) - and the length is capped. A pool address is printable ASCII, so a real one is logged unchanged.
         /// </summary>
         public static string ForLog(string? value)
         {
             if (value == null) return "(null)";
             var cut = value.Length > 80 ? value.Substring(0, 80) + "..." : value;
-            return new string(cut.Select(c => char.IsControl(c) ? '?' : c).ToArray());
+            return new string(cut.Select(c => c >= ' ' && c <= '~' ? c : '?').ToArray());
         }
 
         /// <exception cref="InvalidPoolAddressException">The address cannot be the escrow of the pool.</exception>
