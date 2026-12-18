@@ -762,7 +762,7 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
-        public async Task AStart_RemovesARedisPoolIndexThatIsNoSet_AndWritesThePoolsAgain()
+        public async Task AStart_ReplacesARedisPoolIndexThatIsNoSet_InOneStep()
         {
             // StorePoolAsync wrote the record "index" with SET: the set that lists the pools became a string, and every
             // set command (SMEMBERS at start, SADD on every store) has failed since
@@ -783,9 +783,15 @@ namespace AVMTradeReporterTests.Security
 
             await repository.InitializeAsync(CancellationToken.None);
 
-            Assert.That(deletedKeys, Is.EqualTo(new[] { indexKey }));
-            // the loaded pools are written again, which rebuilds the set
-            redis.Verify(r => r.SetAddAsync(indexKey, (StackExchange.Redis.RedisValue)BiatecPoolAddress, It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Once);
+            // never deleted first: while it is a string, the SADD of other pods fails instead of starting a partial set
+            Assert.That(deletedKeys, Does.Not.Contain(indexKey));
+            redis.Verify(r => r.SetAddAsync(indexKey, It.IsAny<StackExchange.Redis.RedisValue>(), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Never);
+            redis.Verify(r => r.SetAddAsync(indexKey, It.IsAny<StackExchange.Redis.RedisValue[]>(), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Never);
+            // built under a temporary key, then renamed over the index
+            redis.Verify(r => r.SetAddAsync(It.Is<StackExchange.Redis.RedisKey>(k => k.ToString().StartsWith(indexKey + "-rebuild-")),
+                It.Is<StackExchange.Redis.RedisValue[]>(v => v.Contains(BiatecPoolAddress)), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Once);
+            redis.Verify(r => r.KeyRenameAsync(It.Is<StackExchange.Redis.RedisKey>(k => k.ToString().StartsWith(indexKey + "-rebuild-")), indexKey,
+                It.IsAny<StackExchange.Redis.When>(), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Once);
         }
 
         // ---------------------------------------------------------------- the events applied to a stored pool

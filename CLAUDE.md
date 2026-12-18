@@ -581,8 +581,13 @@ each opened a new hole and were taken out again:
   the document id `..` unescaped, and `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole
   index. In Redis a record is `{prefix}{key}` and the list of keys is the set
   `{prefix}index`: the key `index` is that set, and the purge never deletes it. (A record
-  stored under `index` had replaced the set by a string; `LoadPoolsFromRedis` removes an
-  index that is no set and the loaded pools are written again.)
+  stored under `index` had replaced the set by a string. Such an index is not deleted - while
+  it is a string, other pods' `SADD` fails instead of starting a set with a few members that
+  the next start would take for the list. The pools are loaded by key scan and the set is
+  built under a temporary key and `RENAME`d over the index: `RebuildRedisIndexAsync`.)
+- **`PoolRepository` is one instance** (`Program.cs`: `IPoolRepository` resolves the concrete
+  singleton). Two registrations meant two instances, and the second ran the whole
+  initialisation - reload, purge, algod checks - on the first trade it stored.
 - Not covered: a look-alike contract. A Tiny pool's application is not checked against the
   Tinyman validators (issue #52); only the scam rating stands against those.
 

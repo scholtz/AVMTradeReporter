@@ -129,8 +129,10 @@ namespace AVMTradeReporter
                 sp.GetRequiredService<IOptions<AppConfiguration>>(),
                 sp.GetRequiredService<ILogger<MainnetImageProcessor>>()));
             builder.Services.AddSingleton<IndexerRepository>();
-            builder.Services.AddSingleton<IPoolRepository, PoolRepository>();
+            // ONE instance for both: TradeRepository / LiquidityRepository take the concrete type, and a second instance
+            // would run the whole initialisation again (reload, purge, algod checks) on the first trade it stores
             builder.Services.AddSingleton<PoolRepository>();
+            builder.Services.AddSingleton<IPoolRepository>(sp => sp.GetRequiredService<PoolRepository>());
             builder.Services.AddSingleton<AggregatedPoolRepository>();
             builder.Services.AddSingleton<TradeRepository>();
             builder.Services.AddSingleton<LiquidityRepository>();

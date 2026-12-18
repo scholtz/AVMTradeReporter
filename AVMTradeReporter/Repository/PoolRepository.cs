@@ -109,10 +109,15 @@ namespace AVMTradeReporter.Repository
                 // checked too, otherwise a record only Elasticsearch holds would survive every start (and stay searchable)
                 await PurgeInvalidPoolsAsync(alsoCheckElasticsearch: redisLoadCount > 0, cancellationToken);
 
-                // Save to Redis for future starts
-                if ((elasticLoadCount > 0 || _redisIndexNeedsRebuild) && _redisDatabase != null && _appConfig.Redis.Enabled)
+                // the index was no set: the pools came from the key scan (or Elasticsearch), the list is written in one step
+                if (_redisIndexNeedsRebuild && elasticLoadCount == 0)
                 {
-                    _redisIndexNeedsRebuild = false;
+                    await RebuildRedisIndexAsync();
+                }
+
+                // Save to Redis for future starts
+                if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
+                {
                     await SaveAllPoolsToRedis(cancellationToken);
                     _logger.LogInformation("Saved {count} pools to Redis", _poolsCache.Count);
                 }
@@ -452,18 +457,19 @@ namespace AVMTradeReporter.Repository
 
                 // A record is stored as the string {prefix}{address}; the set {prefix}index lists the addresses. A record
                 // with the key "index" (written through the old reload endpoint, issue #50) therefore replaced the set by
-                // a string: every command on the set fails from then on. Such a key is no pool list - it is removed, the
-                // records are found by the key scan below, and the set is written again after the load.
+                // a string: every command on the set fails from then on. Such a key is no pool list: the records are found
+                // by the key scan below, and the set is put in its place in one step after the load
+                // (RebuildRedisIndexAsync). The string is NOT deleted first - while it is there, the SADD of other pods
+                // fails instead of starting a new set with a few members, which the next start would take for the list.
                 var indexType = await _redisDatabase.KeyTypeAsync(indexKey);
                 if (indexType != RedisType.None && indexType != RedisType.Set)
                 {
-                    _logger.LogWarning("The Redis pool index {indexKey} is a {type}, not a set: removing it, it is rebuilt from the loaded pools", indexKey, indexType);
-                    await _redisDatabase.KeyDeleteAsync(indexKey);
+                    _logger.LogWarning("The Redis pool index {indexKey} is a {type}, not a set: loading by key scan, the index is rebuilt from the loaded pools", indexKey, indexType);
                     _redisIndexNeedsRebuild = true;
                 }
 
                 // Prefer index set if present for efficiency
-                if (await _redisDatabase.KeyExistsAsync(indexKey))
+                if (!_redisIndexNeedsRebuild && await _redisDatabase.KeyExistsAsync(indexKey))
                 {
                     var members = await _redisDatabase.SetMembersAsync(indexKey);
                     foreach (var member in members)
@@ -594,14 +600,12 @@ namespace AVMTradeReporter.Repository
 
             try
             {
-                var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
                 var tasks = _poolsCache.Values.Select(async pool =>
                 {
                     var poolId = GeneratePoolId(pool.PoolAddress);
                     var redisKey = $"{_appConfig.Redis.KeyPrefix}{poolId}";
                     var poolJson = JsonSerializer.Serialize(pool);
                     await _redisDatabase.StringSetAsync(redisKey, poolJson);
-                    await _redisDatabase.SetAddAsync(indexKey, pool.PoolAddress);
                 });
 
                 await Task.WhenAll(tasks);
@@ -609,6 +613,37 @@ namespace AVMTradeReporter.Repository
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to save pools to Redis");
+                return;
+            }
+            await RebuildRedisIndexAsync();
+        }
+
+        /// <summary>
+        /// Puts the set of the cached pool addresses in place of {prefix}index in one step: built under a temporary key,
+        /// then RENAMEd over the index (which also replaces an index that is no set). A reader never sees a partial index -
+        /// it would load only those pools and never fall back to Elasticsearch. True when the index was written.
+        /// </summary>
+        private async Task<bool> RebuildRedisIndexAsync()
+        {
+            if (_redisDatabase == null || !_appConfig.Redis.Enabled) return false;
+            var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
+            var tempKey = $"{_appConfig.Redis.KeyPrefix}index-rebuild-{Guid.NewGuid():N}";
+            try
+            {
+                foreach (var batch in _poolsCache.Keys.Chunk(PurgeBatchSize))
+                {
+                    await _redisDatabase.SetAddAsync(tempKey, batch.Select(k => (RedisValue)k).ToArray());
+                }
+                if (_poolsCache.IsEmpty) return false;
+                await _redisDatabase.KeyRenameAsync(tempKey, indexKey);
+                _redisIndexNeedsRebuild = false;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to rebuild the Redis pool index {indexKey}", indexKey);
+                try { await _redisDatabase.KeyDeleteAsync(tempKey); } catch (Exception) { /* best effort */ }
+                return false;
             }
         }
 

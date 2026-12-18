@@ -704,7 +704,12 @@ namespace AVMTradeReporter.Services.CoinGecko
             catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
             {
                 // not transient, and about this event's address only (Biatec / Pact addresses are derived above, so this is
-                // a Tiny event with a malformed address): this event is skipped at once, the application is not given up
+                // a Tiny event with a malformed address): this event is skipped at once, the application is not given up.
+                // The processor refused before any read, so this was no load attempt: the bookkeeping is rolled back, or
+                // the next event of the same application would find "tried recently" and answer 503 for the range.
+                _eventsCache.Remove(triedKey);
+                if (attempts == 0) _eventsCache.Remove(attemptsKey);
+                else _eventsCache.Set(attemptsKey, attempts, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
                 _logger.LogWarning("CoinGecko: an event of application {appId} is skipped - {violation}", appId, ex.Message);
                 return false;
             }
