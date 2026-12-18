@@ -639,7 +639,8 @@ each opened a new hole and were taken out again:
   keeps it in the stores for the next start but out of this pod's cache, so its frozen
   reserves are in no pair meanwhile (the search's Elasticsearch fallback may still find
   it - accepted). With an empty validator list (Voi, an unconfigured GenesisId) no Tiny
-  record is deleted at all, they are only left out of the cache.
+  record is deleted at all, they are only left out of the cache; so is a Tiny record stored
+  without an application id.
   The processors' per-application load lock is static: a load hung on algod holds it for
   good (tests use their own application ids for that case). A new network with Tinyman
   needs its validator ids here first, or every Tiny pool of it is refused and purged; the

@@ -169,7 +169,8 @@ namespace AVMTradeReporter.Repository
         /// forged swap (mainnet: the lending-pool router 1385499515), but also where a real Pact / Biatec pool lives that an
         /// old event labelled Tiny. Those are set aside and decided by the Biatec / Pact processor once the cache is up
         /// (<see cref="VerifyApplicationPoolsLabelledTinyAsync"/>). On a network without a validator list (Voi, or a
-        /// GenesisId nobody configured) no Tiny record is deleted: they are only left out of the cache.</item>
+        /// GenesisId nobody configured) no Tiny record is deleted: they are only left out of the cache - so is a Tiny
+        /// record without an application id.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -208,10 +209,11 @@ namespace AVMTradeReporter.Repository
                 {
                     reasons[key] = "its key is not a pool address";
                 }
-                else if (pool.Protocol == DEXProtocol.Tiny && TinymanValidators.AppIds.Count == 0)
+                else if (pool.Protocol == DEXProtocol.Tiny && (TinymanValidators.AppIds.Count == 0 || pool.PoolAppId == 0))
                 {
-                    // no validator list for this network (Voi, or a GenesisId nobody configured): that proves nothing about
-                    // the stored records - not served, but never deleted on it
+                    // no validator list for this network (Voi, or a GenesisId nobody configured), or no application id to
+                    // check against it: that proves nothing about the record - not served, but never deleted on it (a real
+                    // pool's next event registers it with its application id)
                     tinyWithoutValidatorList.Add((key, pool));
                 }
                 else if (pool.Protocol == DEXProtocol.Tiny && !TinymanValidators.IsValidator(pool.PoolAppId)
@@ -277,7 +279,7 @@ namespace AVMTradeReporter.Repository
             foreach (var (key, pool) in tinyWithoutValidatorList) _poolsCache.TryRemove(new KeyValuePair<string, Pool>(key, pool));
             if (tinyWithoutValidatorList.Count > 0)
             {
-                _logger.LogWarning("{count} stored Tiny pools are left out of the cache: this network has no Tinyman validator list (AppConfiguration.TinymanValidatorAppIds / GenesisId); they stay in the stores", tinyWithoutValidatorList.Count);
+                _logger.LogWarning("{count} stored Tiny pools are left out of the cache: no Tinyman validator list for this network (AppConfiguration.TinymanValidatorAppIds / GenesisId), or no application id; they stay in the stores", tinyWithoutValidatorList.Count);
             }
             await RemovePoolRecordsAsync(reasons.Select(r => (r.Key, candidates[r.Key], r.Value)).ToList(), cancellationToken);
         }

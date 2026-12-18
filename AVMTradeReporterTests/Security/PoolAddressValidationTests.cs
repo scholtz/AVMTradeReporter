@@ -1299,6 +1299,21 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
+        public async Task AStart_ServesNoTinyRecordWithoutAnApplicationId_ButDeletesNone()
+        {
+            var withoutId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = 0, Protocol = DEXProtocol.Tiny };
+            var real = new PoolModel { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { withoutId, real });
+            var repository = CreateRepository(elastic.CreateClient(), new LocalStateAlgod());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Null);
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
+        }
+
+        [Test]
         public async Task AStart_WithoutAValidatorList_DeletesNoTinyRecord_ButServesNone()
         {
             // Voi, or a GenesisId nobody configured: an empty list proves nothing about what is stored
