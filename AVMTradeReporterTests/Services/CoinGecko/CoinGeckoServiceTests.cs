@@ -1047,6 +1047,27 @@ namespace AVMTradeReporterTests.Services.CoinGecko
         }
 
         [Test]
+        public async Task Events_AnOldTinyLabelledEventAtAnApplicationsEscrow_DoesNotGiveUpThatApplication()
+        {
+            // a Pact / Biatec pool an old event labelled Tiny: the Tiny load is refused, its other events still load the pool
+            var appEscrow = Algorand.Address.ForApplication(424242).EncodeAsString();
+            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
+            foreach (var id in new[] { "OLD1", "OLD2" })
+            {
+                var old = Swap(id, 10, id == "OLD1" ? 1UL : 2UL, 0, appId: 424242);
+                old.Protocol = DEXProtocol.Tiny;
+                old.PoolAddress = appEscrow;
+                _source.Trades.Add(old);
+            }
+            _config.CoinGecko.UnknownPoolLoadAttempts = 10;
+            var service = new CoinGeckoService(Options.Create(_config), _tracker, _source, pools, _assets.Object, new ServiceCollection().BuildServiceProvider(), NullLogger<CoinGeckoService>.Instance, _time);
+
+            await service.GetEventsJsonAsync(10, 10, default);
+
+            // each event was tried: the application was not given up on the first
+            Assert.That(pools.Loads, Is.EqualTo(2));
+        }
+        [Test]
         public async Task Events_OfATinyApplicationThatIsNotATinymanValidator_GiveTheApplicationUpAtOnce()
         {
             // the refusal is about the application (issue #52), not one event's address: no event of it is tried again
