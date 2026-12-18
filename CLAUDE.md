@@ -622,13 +622,15 @@ each opened a new hole and were taken out again:
   Voi none), overridable with `AppConfiguration.TinymanValidatorAppIds`; `Program.cs`
   configures it before anything loads a pool. `PoolAddressValidator.GetViolation` refuses
   other applications, so the events, the processor, the reload endpoint and the start purge
-  all follow it. The purge removes Tiny-labelled records of other applications without an
-  algod read (Tiny state in a non-validator is no evidence - testnet 771952088 is a copy of
-  the validator program by another creator), also at the escrow of that application (the
-  deposit receiver of a forged swap). Records of other labels still need algod's evidence,
-  so a validator missing from the list costs no Pact / Biatec labelled record. A new network
-  with Tinyman needs its validator ids here first, or every Tiny pool of it is refused and
-  purged; the start prints the list in force.
+  all follow it. In the start purge, Tiny pool state counts as evidence only in a validator
+  (testnet 771952088 is a copy of the validator program by another creator): a Tiny-labelled
+  record of another application, and a Pact / Biatec-labelled record at a foreign address
+  whose application is no validator, are removed without an algod read. One exception: a
+  Tiny-labelled record at the escrow of its own application - the deposit receiver of a
+  forged swap, or a real Pact / Biatec pool an old event labelled Tiny - is kept when algod
+  shows the application holds Pact / Biatec pool global state (or cannot tell); the refresh
+  relabels it. A new network with Tinyman needs its validator ids here first, or every Tiny
+  pool of it is refused and purged; the start prints the list in force.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
   address, so the address check passes; only the scam rating stands against those (issue #59).
 

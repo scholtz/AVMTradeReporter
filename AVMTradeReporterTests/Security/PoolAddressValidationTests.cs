@@ -518,6 +518,8 @@ namespace AVMTradeReporterTests.Security
         private sealed class LocalStateAlgod : HttpMessageHandler
         {
             public HashSet<(string Address, ulong AppId)> TinyPools { get; } = new();
+            /// <summary>Applications whose global state is that of a Biatec pool (GET /v2/applications/{id}).</summary>
+            public HashSet<ulong> ApplicationPools { get; } = new();
             public bool Fail { get; set; }
             public ConcurrentQueue<string> Paths { get; } = new();
 
@@ -526,6 +528,27 @@ namespace AVMTradeReporterTests.Security
                 var path = request.RequestUri!.AbsolutePath;
                 Paths.Enqueue(path);
                 if (Fail) return Respond(HttpStatusCode.InternalServerError, new Dictionary<string, object> { ["message"] = "unavailable" });
+                foreach (var appId in ApplicationPools)
+                {
+                    if (path != $"/v2/applications/{appId}") continue;
+                    static Dictionary<string, object> Key(string key) => new()
+                    {
+                        ["key"] = Convert.ToBase64String(Encoding.ASCII.GetBytes(key)),
+                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = 1, ["bytes"] = "" },
+                    };
+                    return Respond(HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["id"] = appId,
+                        ["params"] = new Dictionary<string, object>
+                        {
+                            ["creator"] = TinyPoolAddress,
+                            ["approval-program"] = "",
+                            ["clear-state-program"] = "",
+                            // the keys of a Biatec pool
+                            ["global-state"] = new[] { Key("bc"), Key("ab"), Key("bb"), Key("lp") },
+                        },
+                    });
+                }
                 foreach (var (address, appId) in TinyPools)
                 {
                     if (path != $"/v2/accounts/{address}/applications/{appId}") continue;
@@ -1187,31 +1210,44 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress, OtherPoolAddress }));
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
-            Assert.That(algod.Paths, Is.Empty, "the verdict needs no algod read");
+            // the forged record at a foreign address needs no read; the one at the escrow: is the application a pool?
+            Assert.That(algod.Paths, Is.EquivalentTo(new[] { $"/v2/applications/{OtherAppId}" }));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task AStart_KeepsAnApplicationPoolWithTheTinyLabel_WhenAlgodShowsItsPoolState(bool algodFails)
+        {
+            // a real Biatec pool at its own escrow that an old event or refresh labelled Tiny: the refresh relabels it.
+            // Kept as well when algod cannot tell (no evidence, no delete)
+            var mislabelled = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { mislabelled });
+            var algod = new LocalStateAlgod { Fail = algodFails };
+            algod.ApplicationPools.Add(BiatecAppId);
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
         }
 
         [Test]
-        public async Task AStart_StillNeedsAlgodsEvidence_ForARecordOfAnotherLabel()
+        public async Task AStart_RemovesARecordOfAnotherLabel_WhoseTinyStateIsInAnApplicationThatIsNotAValidator()
         {
-            // the validator list only decides about Tiny labelled records: a Pact labelled record at a foreign address is
-            // judged by algod as before, so a validator missing from the list costs no such record
-            try
-            {
-                TinymanValidators.Configure("voimain-v1.0", null);
-                using var elastic = new FakeElastic(new[] { MislabelledTinyPool() });
-                var algod = new LocalStateAlgod();
-                algod.TinyPools.Add((SecondTinyPoolAddress, TinyValidatorAppId));
-                var repository = CreateRepository(elastic.CreateClient(), algod);
+            // a Pact labelled record at a foreign address, and Tiny state at that address in the (non-validator)
+            // application: that state proves nothing, the record is no "Tiny pool with the wrong label"
+            var record = new PoolModel { PoolAddress = SecondTinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Pact };
+            using var elastic = new FakeElastic(new[] { record });
+            var algod = new LocalStateAlgod();
+            algod.TinyPools.Add((SecondTinyPoolAddress, OtherAppId));
+            var repository = CreateRepository(elastic.CreateClient(), algod);
 
-                await repository.InitializeAsync(CancellationToken.None);
+            await repository.InitializeAsync(CancellationToken.None);
 
-                Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
-                Assert.That(elastic.DeletedIds, Is.Empty);
-            }
-            finally
-            {
-                TinymanValidators.Configure("mainnet-v1.0", null);
-            }
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { SecondTinyPoolAddress }));
+            Assert.That(algod.Paths, Is.Empty);
         }
     }
 }

@@ -153,15 +153,18 @@ namespace AVMTradeReporter.Repository
         /// it holds the state of that application under a foreign address - a copy of that application's pool. No event
         /// is ever applied to such a record and no processor refreshes it, so keeping it would keep stale reserves in a
         /// pair for good. If the address is a real pool (a Tiny pool), its next event registers it properly.
-        /// Exception: the record is a real Tiny pool carrying the wrong label (its application id is then the Tiny
-        /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
-        /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
-        /// Without an answer from algod the record is kept.</item>
+        /// Exception: the record is a real Tiny pool carrying the wrong label - its application is then a Tinyman validator
+        /// and algod shows the address holds Tiny pool state in it (<see cref="HoldsTinyPoolStateAsync"/>); the events and
+        /// the periodic refresh correct the label. Tiny state in any other application is no evidence (issue #52: anyone
+        /// can deploy an application, or a copy of the validator program, that writes such state), so the record of a
+        /// non-validator is removed without a read - a Tiny pool of a validator missing from the list would be refused by
+        /// every event and load anyway. Without an answer from algod the record is kept.</item>
         /// <item>a Tiny record of an application that is not a Tinyman validator of this network (issue #52): a "pool"
         /// registered from a [pay][call of an own application with the swap argument] group, with reserves its author
-        /// chose - also at the escrow of that application, the deposit's receiver. Tiny state in such an application is
-        /// no evidence, so no algod read. Only the Tiny label decides this; a record of another label still needs the
-        /// algod evidence above, so a validator missing from the list costs no Pact / Biatec labelled record.</item>
+        /// chose. Removed without a read, unless it sits at the escrow of its application - the deposit receiver of such a
+        /// forged swap, but also where a real Pact / Biatec pool lives that an old event or refresh labelled Tiny: kept
+        /// when algod shows the application holds the global state of a Pact or Biatec pool
+        /// (<see cref="HoldsApplicationPoolStateAsync"/>; the periodic refresh then relabels it), or cannot tell.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -206,28 +209,33 @@ namespace AVMTradeReporter.Repository
                 }
             }
 
-            // The chain decides whether such a record is a real Tiny pool with the wrong label - not the labels of other
-            // stored pools. The start waits for this, so the reads run in parallel under a per-read and a total budget; a
-            // record that was not judged in time is kept (no evidence, no delete) and checked again at the next start.
+            // The chain decides whether such a record is a real pool with the wrong label - not the labels of other stored
+            // pools. The start waits for this, so the reads run in parallel under a per-read and a total budget; a record
+            // that was not judged in time is kept (no evidence, no delete) and checked again at the next start.
             using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             budget.CancelAfter(PurgeAlgodTotalBudget);
             using var parallel = new SemaphoreSlim(PurgeAlgodParallelism);
             var verdicts = await Task.WhenAll(suspicious.Select(async c =>
             {
-                // a Tiny record of an application that is not a Tinyman validator (issue #52): Tiny pool state in it proves
-                // nothing - anyone can deploy an application, or a copy of the validator program, that writes such state
-                if (c.Pool.Protocol == DEXProtocol.Tiny) return (Candidate: c, IsTinyPool: (bool?)false);
+                var appId = c.Pool.PoolAppId;
+                // a Tiny labelled record here is of a non-validator (that is its violation); at the escrow of its own
+                // application it may be an application pool with the wrong label
+                var applicationPoolCandidate = c.Pool.Protocol == DEXProtocol.Tiny && Algorand.Address.ForApplication(appId).EncodeAsString() == c.Key;
+                // anything else can only be a real pool as a Tiny pool of a Tinyman validator (issue #52)
+                if (!applicationPoolCandidate && !TinymanValidators.IsValidator(appId)) return (Candidate: c, IsPool: (bool?)false);
                 try
                 {
                     await parallel.WaitAsync(budget.Token);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return (Candidate: c, IsTinyPool: (bool?)null);
+                    return (Candidate: c, IsPool: (bool?)null);
                 }
                 try
                 {
-                    return (Candidate: c, IsTinyPool: await HoldsTinyPoolStateAsync(c.Key, c.Pool.PoolAppId, budget.Token));
+                    return (Candidate: c, IsPool: applicationPoolCandidate
+                        ? await HoldsApplicationPoolStateAsync(appId, budget.Token)
+                        : await HoldsTinyPoolStateAsync(c.Key, appId, budget.Token));
                 }
                 finally
                 {
@@ -235,9 +243,9 @@ namespace AVMTradeReporter.Repository
                 }
             }));
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (var (c, isTinyPool) in verdicts)
+            foreach (var (c, isPool) in verdicts)
             {
-                if (isTinyPool == false)
+                if (isPool == false)
                 {
                     reasons[c.Key] = c.Pool.Protocol == DEXProtocol.Tiny
                         ? $"application {c.Pool.PoolAppId} is not a Tinyman validator"
@@ -245,8 +253,11 @@ namespace AVMTradeReporter.Repository
                 }
                 else
                 {
+                    var why = isPool == null ? "algod could not tell in time whether it is a pool"
+                        : c.Pool.Protocol == DEXProtocol.Tiny ? "it is an application pool with the Tiny label"
+                        : "it is a Tiny pool with the wrong label";
                     _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
-                        c.Key, c.Pool.PoolAppId, c.Pool.Protocol, c.Violation, isTinyPool == true ? "it is a Tiny pool with the wrong label" : "algod could not tell in time whether it is a Tiny pool");
+                        c.Key, c.Pool.PoolAppId, c.Pool.Protocol, c.Violation, why);
                 }
             }
 
@@ -305,6 +316,42 @@ namespace AVMTradeReporter.Repository
                 {
                     _logger.LogError(ex, "Failed to remove {count} invalid pool records from Elasticsearch", batch.Length);
                 }
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="appId"/> holds the global state of a Pact pool (classic, weighted or CLAMM) or of a Biatec
+        /// pool - the keys its pool processor needs first: true / false on an answer from algod (404 = no such application
+        /// = false), null when there is no algod or it failed - no evidence, the caller keeps the record.
+        /// </summary>
+        private async Task<bool?> HoldsApplicationPoolStateAsync(ulong appId, CancellationToken cancellationToken)
+        {
+            var algod = _serviceProvider?.GetService<Algorand.Algod.IDefaultApi>();
+            if (algod == null) return null;
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            read.CancelAfter(PurgeAlgodReadTimeout);
+            try
+            {
+                var app = await algod.GetApplicationByIDAsync(read.Token, appId);
+                var keys = app?.Params?.GlobalState?.Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
+                bool Has(params string[] names) => names.All(n => keys.Contains(Convert.ToBase64String(System.Text.Encoding.ASCII.GetBytes(n))));
+                return Has(Processors.PactWeightedPoolHelper.KeyReserveA)
+                    || Has(Processors.PactClammHelper.KeyCurrentPrice)
+                    || Has("A", "B", "LTID", "CONFIG")
+                    || Has("bc", "ab", "bb", "lp");
+            }
+            catch (Algorand.ApiException ex) when (ex.StatusCode == 404)
+            {
+                return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Could not read the global state of application {appId}: {error}", appId, ex.Message);
+                return null;
             }
         }
 

@@ -19,8 +19,9 @@ namespace AVMTradeReporterTests.Processors.LiquidityAdd
 
         private static async Task<DummyLiquidityService> ProcessRouterBlockAsync()
         {
-            var client = new Algorand.Gossip.GossipHttpClient(Algorand.Gossip.GossipHttpConfiguration.MainNetArchival);
-            var block = await client.FetchBlockAsync(67683916);
+            // the block as a mainnet archival relay serves it (GET /v1/mainnet-v1.0/block/14ap8s): CI runs offline
+            var block = Algorand.Utils.Encoder.DecodeFromMsgPack<Algorand.Algod.Model.CertifiedBlock>(await File.ReadAllBytesAsync(Path.Combine(TestContext.CurrentContext.TestDirectory, "Data", "block-mainnet-67683916.msgpack")));
+            Assert.That(block.Block.Round, Is.EqualTo(67683916UL));
             var txProcessor = new TransactionProcessor(new LoggerFactory().CreateLogger<TransactionProcessor>());
             var liquidity = new DummyLiquidityService();
             using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
