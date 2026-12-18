@@ -206,14 +206,16 @@ namespace AVMTradeReporter.Services
 
             Algorand.Algod.Model.Transactions.SignedTransaction? prevTx1 = null;
             Algorand.Algod.Model.Transactions.SignedTransaction? prevTx2 = null;
-            if (current.Detail?.InnerTxns != null)
+            if (current.Detail?.InnerTxns is { Count: > 0 })
             {
+                // Once per parent, not once per inner transaction: this used to run (with an unused current.Tx.TxID(), a
+                // msgpack encoding through Newtonsoft) for every inner transaction. A testnet block of 293 calls with 256
+                // inner transactions each (application 777733853, rounds 69790838-69790855) then took ~200 s, and stage
+                // never got past those blocks (issue #54).
+                if (block != null) current.Tx.FillInParamsFromBlockHeader(block);
+                if (txGroup != null) current.Tx.Group = txGroup;
                 foreach (var currTx in current.Detail.InnerTxns)
                 {
-                    if (block != null) current.Tx.FillInParamsFromBlockHeader(block);
-                    if (txGroup != null) current.Tx.Group = txGroup;
-                    var txId = current.Tx.TxID();
-
                     await ProcessTransaction(currTx, prevTx1, prevTx2, block, current.Tx.Group, topTxId, trader, tradeState, tradeService, liquidityService, cancellationToken, position);
                     prevTx2 = prevTx1;
                     prevTx1 = currTx;
