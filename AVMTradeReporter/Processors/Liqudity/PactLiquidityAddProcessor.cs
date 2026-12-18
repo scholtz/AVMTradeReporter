@@ -1,4 +1,4 @@
-﻿using Algorand;
+using Algorand;
 using Algorand.Algod.Model.Transactions;
 using AVM.ClientGenerator.Core;
 using AVMTradeReporter.Model;
@@ -138,7 +138,7 @@ namespace AVMTradeReporter.Processors.Liqudity
                     AssetAmountA = assetAAmount,
                     AssetAmountB = assetBAmount,
                     AssetAmountLP = assetLPAmount,
-                    TxId = current.Tx.TxID(),
+                    TxId = AVMTradeReporter.Services.TxIds.Of(current.Tx),
                     BlockId = block?.Round ?? 0,
                     TxGroup = Convert.ToBase64String(current.Tx.Group.Bytes),
                     Timestamp = DateTimeOffset.FromUnixTimeSeconds(Convert.ToInt64(block?.Timestamp ?? 0)),

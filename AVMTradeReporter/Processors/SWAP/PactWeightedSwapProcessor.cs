@@ -94,7 +94,7 @@ namespace AVMTradeReporter.Processors.SWAP
                 AssetIdOut = assetIdOut,
                 AssetAmountIn = assetAmountIn,
                 AssetAmountOut = assetAmountOut,
-                TxId = current.Tx.TxID(),
+                TxId = AVMTradeReporter.Services.TxIds.Of(current.Tx),
                 BlockId = block?.Round ?? 0,
                 TxGroup = Convert.ToBase64String(current.Tx.Group.Bytes),
                 Timestamp = block == null ? DateTimeOffset.UtcNow : DateTimeOffset.FromUnixTimeSeconds(Convert.ToInt64(block?.Timestamp ?? 0)),

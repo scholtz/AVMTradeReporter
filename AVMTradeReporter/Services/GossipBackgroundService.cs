@@ -1,4 +1,4 @@
-﻿
+
 using Algorand.Algod.Model.Transactions;
 using Algorand.Gossip;
 using AVMTradeReporter.Model;
@@ -325,7 +325,7 @@ namespace AVMTradeReporter.Services
             {
                 candidate.MessageCount++;
                 candidate.LastMessageUtc = DateTime.UtcNow;
-                if (!_tx_cache.TryGetValue(tx.Tx.TxID(), out _))
+                if (!_tx_cache.TryGetValue(TxIds.Of(tx.Tx), out _))
                 {
                     candidate.WinCount++;
                 }
@@ -339,7 +339,7 @@ namespace AVMTradeReporter.Services
             var tx = txs.FirstOrDefault();
             if (tx == null) return;
 
-            var txId = tx.Tx.TxID();
+            var txId = TxIds.Of(tx.Tx);
             if (_tx_cache.TryGetValue(txId, out _))
             {
                 // Transaction already processed
@@ -363,7 +363,7 @@ namespace AVMTradeReporter.Services
                         try
                         {
                             //currTx.Tx.FillInParamsFromBlockHeader(block.Block);
-                            var currTxId = currTx.Tx.TxID();
+                            var currTxId = TxIds.Of(currTx.Tx);
                             await _transactionProcessor.ProcessTransaction(currTx, prevTx1, prevTx2, null, currTx.Tx.Group, currTxId, currTx.Tx.Sender, TxState.TxPool, this, this, cancellationTokenSource.Token);
                         }
                         catch (Exception exc)

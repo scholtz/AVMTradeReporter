@@ -1,4 +1,4 @@
-﻿using Algorand;
+using Algorand;
 using Algorand.Algod.Model;
 using Algorand.Algod.Model.Transactions;
 using AVMTradeReporter.Model;
@@ -97,7 +97,7 @@ namespace AVMTradeReporter.Services
                         try
                         {
                             currTx.Tx.FillInParamsFromBlockHeader(block.Block);
-                            var txId = currTx.Tx.TxID();
+                            var txId = TxIds.Of(currTx.Tx);
                             await this.ProcessTransaction(currTx, prevTx1, prevTx2, block.Block, currTx.Tx.Group, txId, currTx.Tx.Sender, TxState.Confirmed, tradeService, liquidityService, cancellationToken, new EventPosition(index)); // whatever the transaction type: a processor that matches it must get a position
                         }
                         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

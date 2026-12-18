@@ -118,6 +118,17 @@ runs on a PR). The benchmark drives the real `PendingBlockBatches` and `IndexerS
    `MaxConcurrentTasks` slots but still never processes a block on the loop. Blocks are not
    broadcast to the hub while catching up (hours-old blocks as "the newest block", dozens per
    second); trades and liquidity still are.
+8. **Per-transaction work must be microseconds, because anyone can multiply the transactions.**
+   One application call carries up to 256 inner transactions, at the fee of the call. Testnet app
+   777733853 filled 18 blocks with 293 calls x 256 inner transactions each, and stage stopped for
+   17 days (issue #54): the parent's work was repeated per inner transaction. Two rules follow:
+   - Never call the SDK's `Transaction.TxID()` on this path: it builds a new Newtonsoft contract
+     resolver per call, ~2-3 ms even for a payment, so a block of forged DEX-selector inner calls
+     took ~97 s (issue #56). Use `Services/TxIds.Of(tx)`, which is the same id byte for byte
+     (`TxIdsTests`, also against real blocks) with a shared resolver (microseconds).
+   - Do per-parent work once per parent, not inside the loop over its inner transactions.
+   `Performance/InnerTransactionFanOutPerformanceTests` build both block shapes offline and fail
+   the PR if a block takes seconds again.
 
 What must **not** be traded for speed: `Refresh.WaitFor` stays (a block counts as indexed only
 once it is searchable); the watermark stays contiguous; documents are announced to the live feed
