@@ -762,6 +762,30 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
+        public async Task AStart_FromElasticsearch_OnlyAddsToAHealthyRedisIndex()
+        {
+            // the index may list pools this pod did not load (other pods, a capped load): it is merged into, never replaced
+            var config = new AppConfiguration();
+            config.Redis.Enabled = true;
+            var indexKey = config.Redis.KeyPrefix + "index";
+            var redis = new Mock<StackExchange.Redis.IDatabase>();
+            redis.Setup(r => r.Multiplexer).Returns(new Mock<StackExchange.Redis.IConnectionMultiplexer>().Object);
+            redis.Setup(r => r.KeyTypeAsync(indexKey, It.IsAny<StackExchange.Redis.CommandFlags>())).ReturnsAsync(StackExchange.Redis.RedisType.Set);
+            // a Redis read that failed at start: nothing loaded from Redis, the pools come from Elasticsearch
+            redis.Setup(r => r.KeyExistsAsync(indexKey, It.IsAny<StackExchange.Redis.CommandFlags>())).ThrowsAsync(new TimeoutException("redis"));
+            var options = new OptionsWrapper<AppConfiguration>(config);
+            var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, options, null!, null, null);
+            using var elastic = new FakeElastic(new[] { new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec } });
+            var repository = new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, options, null!, redis.Object, null);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            redis.Verify(r => r.KeyRenameAsync(It.IsAny<StackExchange.Redis.RedisKey>(), indexKey, It.IsAny<StackExchange.Redis.When>(), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Never);
+            redis.Verify(r => r.SetCombineAndStoreAsync(StackExchange.Redis.SetOperation.Union, indexKey, indexKey,
+                It.Is<StackExchange.Redis.RedisKey>(k => k.ToString().StartsWith(indexKey + "-rebuild-")), It.IsAny<StackExchange.Redis.CommandFlags>()), Times.Once);
+        }
+
+        [Test]
         public async Task AStart_ReplacesARedisPoolIndexThatIsNoSet_InOneStep()
         {
             // StorePoolAsync wrote the record "index" with SET: the set that lists the pools became a string, and every

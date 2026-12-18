@@ -584,7 +584,9 @@ each opened a new hole and were taken out again:
   stored under `index` had replaced the set by a string. Such an index is not deleted - while
   it is a string, other pods' `SADD` fails instead of starting a set with a few members that
   the next start would take for the list. The pools are loaded by key scan and the set is
-  built under a temporary key and `RENAME`d over the index: `RebuildRedisIndexAsync`.)
+  built under a temporary key and `RENAME`d over the index: `RebuildRedisIndexAsync`. A
+  healthy index is only ever added to, `SUNIONSTORE` - it may list pools this pod did not
+  load, and replacing it would make the next start load a fraction.)
 - **`PoolRepository` is one instance** (`Program.cs`: `IPoolRepository` resolves the concrete
   singleton). Two registrations meant two instances, and the second ran the whole
   initialisation - reload, purge, algod checks - on the first trade it stored.

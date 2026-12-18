@@ -619,9 +619,11 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// Puts the set of the cached pool addresses in place of {prefix}index in one step: built under a temporary key,
-        /// then RENAMEd over the index (which also replaces an index that is no set). A reader never sees a partial index -
-        /// it would load only those pools and never fall back to Elasticsearch. True when the index was written.
+        /// Writes the cached pool addresses to the set {prefix}index in one step, built under a temporary key. A healthy
+        /// index (a set) is only ever added to (SUNIONSTORE): it may list pools this pod did not load - other pods
+        /// registered them, or this pod's load was partial - and dropping them would make the next start load a fraction.
+        /// Only an index that is no set (<see cref="_redisIndexNeedsRebuild"/>) is replaced, by RENAME; while it is no
+        /// set no other pod can have added to it. A reader never sees a partial index. True when the index was written.
         /// </summary>
         private async Task<bool> RebuildRedisIndexAsync()
         {
@@ -635,8 +637,16 @@ namespace AVMTradeReporter.Repository
                     await _redisDatabase.SetAddAsync(tempKey, batch.Select(k => (RedisValue)k).ToArray());
                 }
                 if (_poolsCache.IsEmpty) return false;
-                await _redisDatabase.KeyRenameAsync(tempKey, indexKey);
-                _redisIndexNeedsRebuild = false;
+                if (_redisIndexNeedsRebuild)
+                {
+                    await _redisDatabase.KeyRenameAsync(tempKey, indexKey);
+                    _redisIndexNeedsRebuild = false;
+                }
+                else
+                {
+                    await _redisDatabase.SetCombineAndStoreAsync(SetOperation.Union, indexKey, indexKey, tempKey);
+                    await _redisDatabase.KeyDeleteAsync(tempKey);
+                }
                 return true;
             }
             catch (Exception ex)
