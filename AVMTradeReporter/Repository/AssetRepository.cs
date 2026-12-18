@@ -1,4 +1,4 @@
-﻿using Algorand.Algod;
+using Algorand.Algod;
 using Algorand.KMD;
 using AVMTradeReporter.Model.Data;
 using AVMTradeReporter.Models.Data;
@@ -438,29 +438,40 @@ namespace AVMTradeReporter.Repository
         internal virtual async Task<IReadOnlyCollection<AssetSnapshot>> LoadSnapshotsFromElasticsearchAsync(CancellationToken cancellationToken)
         {
             if (_elasticClient == null) return Array.Empty<AssetSnapshot>();
-            try
+            // The hydration runs once per start (InitializeAsync does not retry it) and a whole-index read is several requests
+            // (issue #53): a blip on one of them must not leave the pod without a token list. Bounded: the start awaits it.
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            for (var attempt = 1; ; attempt++)
             {
-                var response = await _elasticClient.SearchAsync<AssetSnapshot>(s => s
-                    .Indices(AssetsIndexName)
-                    .Size(10000), cancellationToken);
-                if (response.IsValidResponse)
+                try
                 {
-                    if (response.Documents.Count == 10000)
-                    {
-                        _logger.LogWarning("Asset snapshot hydration hit the 10000 document search window; some assets will be re-fetched on demand");
-                    }
-                    return response.Documents;
+                    // every document, not the first 10 000 of one search (issue #53). A failed page fails the whole read - a
+                    // partial set would be written to Redis and every later start would trust it
+                    var hits = await ElasticIndexReader.ReadAllAsync<AssetSnapshot>(_elasticClient, AssetsIndexName, null, cancellationToken,
+                        onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: hydrating at most {window} asset snapshots from '{index}'; the rest are re-fetched on demand", ElasticIndexReader.SingleSearchWindow, AssetsIndexName));
+                    return hits.Select(h => h.Source).OfType<AssetSnapshot>().ToList();
                 }
-                _logger.LogWarning("Failed to load asset snapshots from Elasticsearch: {error}", response.DebugInformation);
-                return Array.Empty<AssetSnapshot>();
-            }
-            catch (Exception ex)
-            {
-                // The client is configured with ThrowExceptions(); a missing "assets" index on the
-                // very first boot after this feature ships lands here and is expected.
-                _logger.LogWarning(ex, "Could not load asset snapshots from Elasticsearch (expected on first boot before any asset was persisted)");
-                return Array.Empty<AssetSnapshot>();
+                catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, AssetsIndexName))
+                {
+                    // The client is configured with ThrowExceptions(): a missing "assets" index (no asset persisted yet) is
+                    // thrown, and is the one expected empty answer.
+                    _logger.LogWarning("Elasticsearch has no '{index}' index yet - no asset snapshot to hydrate", AssetsIndexName);
+                    return Array.Empty<AssetSnapshot>();
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && attempt <= SnapshotLoadRetryDelays.Count && started.Elapsed < ElasticIndexReader.StartupRetryBudget)
+                {
+                    _logger.LogWarning(ex, "Reading the asset snapshots failed (attempt {attempt}) - trying again", attempt);
+                    await Task.Delay(SnapshotLoadRetryDelays[attempt - 1], cancellationToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Could not load the asset snapshots from Elasticsearch after {attempts} attempts: assets are fetched on demand", attempt);
+                    return Array.Empty<AssetSnapshot>();
+                }
             }
         }
+
+        /// <summary>The waits before the second and third read of the asset snapshots (tests shorten them).</summary>
+        internal IReadOnlyList<TimeSpan> SnapshotLoadRetryDelays { get; set; } = new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) };
     }
 }

@@ -57,7 +57,9 @@ namespace AVMTradeReporterTests.Repository
                     {
                         HttpListenerContext ctx;
                         try { ctx = await _listener.GetContextAsync(); } catch { return; }
-                        var isSearch = ctx.Request.Url!.AbsolutePath.EndsWith("/_search", StringComparison.Ordinal);
+                        // opening a point in time (ElasticIndexReader) is answered like a search: a missing index is a 404 there too
+                        var isSearch = ctx.Request.Url!.AbsolutePath.EndsWith("/_search", StringComparison.Ordinal)
+                            || ctx.Request.Url!.AbsolutePath.EndsWith("/_pit", StringComparison.Ordinal);
                         var bytes = Encoding.UTF8.GetBytes(isSearch ? searchBody : "{\"acknowledged\":true}");
                         ctx.Response.StatusCode = isSearch ? (int)searchStatus : 200;
                         ctx.Response.ContentType = "application/json";

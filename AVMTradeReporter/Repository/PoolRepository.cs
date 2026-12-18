@@ -1,4 +1,4 @@
-﻿using AVMTradeReporter.Hubs;
+using AVMTradeReporter.Hubs;
 using AVMTradeReporter.Model.Configuration;
 using AVMTradeReporter.Model.Data;
 using AVMTradeReporter.Models.Data;
@@ -342,12 +342,11 @@ namespace AVMTradeReporter.Repository
             if (_elasticClient == null) return result;
             try
             {
-                var response = await _elasticClient.SearchAsync<Pool>(s => s
-                    .Indices("pools")
-                    .Size(10000)
-                    .SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken);
-                if (!response.IsValidResponse) return result;
-                foreach (var hit in response.Hits)
+                // every document (issue #53): an invalid record beyond the first 10 000 must be judged too
+                var hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools",
+                    s => s.SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken,
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch could not open a point in time on 'pools': checking at most {window} pool documents", ElasticIndexReader.SingleSearchWindow));
+                foreach (var hit in hits)
                 {
                     if (hit.Id == null) continue;
                     var pool = hit.Source ?? new Pool();
@@ -537,6 +536,9 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>The waits before the second and third read of the pools from Elasticsearch (tests shorten them).</summary>
+        internal IReadOnlyList<TimeSpan> PoolLoadRetryDelays { get; set; } = new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) };
+
         private async Task<int> LoadPoolsFromElasticsearch(CancellationToken cancellationToken)
         {
             try
@@ -546,34 +548,43 @@ namespace AVMTradeReporter.Repository
                     _logger.LogError("Elasticsearch client is not initialized");
                     return 0;
                 }
-                var searchResponse = await _elasticClient.SearchAsync<Pool>(s => s
-                    .Indices("pools")
-                    .Size(10000), cancellationToken);
-
-                if (searchResponse.IsValidResponse)
+                // every document, not the first 10 000 of one search (issue #53: mainnet had 12 232 pools); an error -
+                // a missing index included - is thrown and handled below. The read is several requests: one that fails is
+                // read again a bounded number of times right here (the start awaits it), because a failed load would let
+                // the pod open its port without pools and retry only lazily, FailedLoadRetryInterval later (HA rule).
+                List<Elastic.Clients.Elasticsearch.Core.Search.Hit<Pool>> hits;
+                var started = System.Diagnostics.Stopwatch.StartNew();
+                for (var attempt = 1; ; attempt++)
                 {
-                    _backendAnswered = true;
-                    int loadedCount = 0;
-                    foreach (var pool in searchResponse.Documents)
+                    try
                     {
-                        var poolId = GeneratePoolId(pool.PoolAddress);
-                        _poolsCache.TryAdd(poolId, pool);
-                        _keysLoadedFromStores.Enqueue(poolId);
-                        loadedCount++;
+                        hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools", null, cancellationToken,
+                            onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
+                        break;
                     }
-
-                    return loadedCount;
+                    catch (Exception ex) when (!ElasticErrors.IsIndexNotFound(ex, "pools") && !cancellationToken.IsCancellationRequested && attempt <= PoolLoadRetryDelays.Count && started.Elapsed < ElasticIndexReader.StartupRetryBudget)
+                    {
+                        _logger.LogWarning(ex, "Reading the pools from Elasticsearch failed (attempt {attempt}) - trying again", attempt);
+                        await Task.Delay(PoolLoadRetryDelays[attempt - 1], cancellationToken);
+                    }
                 }
-
-                // index_not_found (404) = the 'pools' index does not exist yet (a bare 404 from a proxy / wrong URL is NOT an answer): a network without any pool (the index is created by the first one)
-                if (searchResponse.ApiCallDetails.HttpStatusCode == 404 && searchResponse.ElasticsearchServerError?.Error?.Type == "index_not_found_exception")
+                int loadedCount = 0;
+                foreach (var hit in hits)
                 {
-                    _backendAnswered = true;
-                    _logger.LogWarning("Elasticsearch has no 'pools' index yet - no pool has ever been stored");
-                    return 0;
+                    // a document whose source lacks the address (as ReadElasticsearchPoolKeysAsync handles it): its id is
+                    // the key it is stored under, and the purge judges it like every other record - it must not stop the load
+                    var pool = hit.Source;
+                    if (pool == null) continue;
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) pool.PoolAddress = hit.Id ?? string.Empty;
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) continue;
+                    var poolId = GeneratePoolId(pool.PoolAddress);
+                    _poolsCache.TryAdd(poolId, pool);
+                    _keysLoadedFromStores.Enqueue(poolId);
+                    loadedCount++;
                 }
-                _logger.LogError("Failed to load pools from Elasticsearch: {error}", searchResponse.DebugInformation);
-                return 0;
+                // only a load that got through every document counts as answered (a failed one is retried)
+                _backendAnswered = true;
+                return loadedCount;
             }
             catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
             {
