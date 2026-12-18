@@ -536,6 +536,9 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>The waits before the second and third read of the pools from Elasticsearch (tests shorten them).</summary>
+        internal IReadOnlyList<TimeSpan> PoolLoadRetryDelays { get; set; } = new[] { TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(5) };
+
         private async Task<int> LoadPoolsFromElasticsearch(CancellationToken cancellationToken)
         {
             try
@@ -546,9 +549,24 @@ namespace AVMTradeReporter.Repository
                     return 0;
                 }
                 // every document, not the first 10 000 of one search (issue #53: mainnet had 12 232 pools); an error -
-                // a missing index included - is thrown and handled below
-                var hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools", null, cancellationToken,
-                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
+                // a missing index included - is thrown and handled below. The read is several requests: one that fails is
+                // read again a bounded number of times right here (the start awaits it), because a failed load would let
+                // the pod open its port without pools and retry only lazily, FailedLoadRetryInterval later (HA rule).
+                List<Elastic.Clients.Elasticsearch.Core.Search.Hit<Pool>> hits;
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools", null, cancellationToken,
+                            onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
+                        break;
+                    }
+                    catch (Exception ex) when (!ElasticErrors.IsIndexNotFound(ex, "pools") && !cancellationToken.IsCancellationRequested && attempt <= PoolLoadRetryDelays.Count)
+                    {
+                        _logger.LogWarning(ex, "Reading the pools from Elasticsearch failed (attempt {attempt}) - trying again", attempt);
+                        await Task.Delay(PoolLoadRetryDelays[attempt - 1], cancellationToken);
+                    }
+                }
                 int loadedCount = 0;
                 foreach (var hit in hits)
                 {

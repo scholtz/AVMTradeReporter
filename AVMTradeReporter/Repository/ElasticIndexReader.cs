@@ -104,8 +104,8 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// The cluster has no point-in-time API (a version / distribution without the endpoint): 405 or 501, or a 400 that
-        /// says the endpoint is unknown ("no handler found for uri"). Any other 400 - a keep_alive above
+        /// The point-in-time API is not available to this client: 405 or 501 or a 400 saying the endpoint is unknown ("no
+        /// handler found for uri") - a version / distribution without it - or a 403 (a role without the privilege). Any other 400 - a keep_alive above
         /// search.max_keep_alive, a closed index - is a real error and must not quietly turn into a 10 000 document load; a
         /// missing index (404) and every transient failure are thrown as well.
         /// </summary>
@@ -115,7 +115,9 @@ namespace AVMTradeReporter.Repository
             {
                 if (e is TransportException { ApiCallDetails.HttpStatusCode: int status })
                 {
-                    if (status is 405 or 501) return true;
+                    // 403: credentials that may search but not open a point in time (a custom role without
+                    // indices:data/read/open_point_in_time) - the plain search still works or is refused itself
+                    if (status is 403 or 405 or 501) return true;
                     return status == 400 && ex.ToString().Contains("no handler found for uri", StringComparison.OrdinalIgnoreCase);
                 }
             }

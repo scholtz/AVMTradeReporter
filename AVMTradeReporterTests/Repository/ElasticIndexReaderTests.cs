@@ -284,6 +284,7 @@ namespace AVMTradeReporterTests.Repository
         [TestCase(400, "{\"error\":\"no handler found for uri [/docs/_pit?keep_alive=2m] and method [POST]\",\"status\":400}")]
         [TestCase(405, "{\"error\":\"Incorrect HTTP method for uri [/docs/_pit] and method [POST], allowed: [GET]\",\"status\":405}")]
         [TestCase(501, "{\"error\":{\"type\":\"exception\",\"reason\":\"not implemented\"},\"status\":501}")]
+        [TestCase(403, "{\"error\":{\"type\":\"security_exception\",\"reason\":\"action [indices:data/read/open_point_in_time] is unauthorized\"},\"status\":403}")]
         public async Task ReadAll_OnAClusterWithoutPointsInTime_FallsBackToTheSingleSearch(int status, string body)
         {
             // never less than what every caller loaded before: one plain search
@@ -426,19 +427,39 @@ namespace AVMTradeReporterTests.Repository
         private static PoolRepository Repository(PagingElastic elastic)
         {
             var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, Options.Create(new AppConfiguration()), null!, null, null);
-            return new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), null!, null, null);
+            return new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), null!, null, null)
+            {
+                PoolLoadRetryDelays = new[] { TimeSpan.Zero, TimeSpan.Zero },
+            };
         }
 
         [Test]
-        public async Task AStart_WhoseSecondPageFails_IsAFailedLoad_NotAPartialSuccess()
+        public async Task AStart_WhosePagesKeepFailing_IsAFailedLoad_NotAPartialSuccess()
         {
             // a failed load is retried (PoolRepository.FailedLoadRetryInterval); 5 000 pools reported as "loaded" would not be
-            using var elastic = new PagingElastic("pools", MainnetSizedPools()) { FailingPage = 2 };
+            using var elastic = new PagingElastic("pools", MainnetSizedPools()) { FailingFromPage = 2 };
             var repository = Repository(elastic);
 
             await repository.InitializeAsync(CancellationToken.None);
 
             Assert.That(repository.PoolLoadSucceeded, Is.False);
+            Assert.That(elastic.Requests.Count(r => r.StartsWith("POST /pools/_pit", StringComparison.Ordinal)), Is.EqualTo(3), "three attempts");
+            var loaded = repository.GetAllPoolAddresses().ToHashSet();
+            Assert.That(PoolAddresses().Count(loaded.Contains), Is.Zero, "nothing of a failed read enters the cache");
+        }
+
+        [Test]
+        public async Task AStart_WithOneFailedPage_ReadsAgain_AndLoadsEveryPool()
+        {
+            // the port must not open without pools because of one blip (HA rule)
+            using var elastic = new PagingElastic("pools", MainnetSizedPools()) { FailingPage = 2 };
+            var repository = Repository(elastic);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.PoolLoadSucceeded, Is.True);
+            var loaded = repository.GetAllPoolAddresses().ToHashSet();
+            Assert.That(PoolAddresses().Count(loaded.Contains), Is.EqualTo(MainnetSizedCount));
         }
 
         [Test]
