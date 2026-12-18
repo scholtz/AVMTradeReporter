@@ -571,7 +571,11 @@ each opened a new hole and were taken out again:
   pool with the wrong label (the label of a stored pool is not evidence), kept and corrected
   by its events and the refresh. Without an answer from algod the record is kept: removed
   only on evidence. No event rewrites or evicts a record.
-  The stores are cleaned in batches of 500: the start waits for this.
+  The start waits for the purge, so it is bounded: the algod reads run 8 at a time, 5 s each,
+  30 s in all (a record not judged in time is kept and checked at the next start), and the
+  stores are cleaned in batches of 500. When Redis supplied the pools, the Elasticsearch
+  documents are checked too (ids and three fields only) - otherwise junk only Elasticsearch
+  holds would survive every start and stay searchable.
 - **Never build a store command from a stored key without thinking what else it can name.**
   The purge deletes from Elasticsearch with a delete-by-query on `ids`: the client leaves
   the document id `..` unescaped, and `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole

@@ -561,6 +561,7 @@ namespace AVMTradeReporterTests.Security
             var cache = (ConcurrentDictionary<string, PoolModel>)typeof(PoolRepository).GetField("_poolsCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
             cache.TryRemove(TinyPoolAddress, out _);
+            for (ulong i = 0; i < 20; i++) cache.TryRemove(Address.ForApplication(5_000_000 + i).EncodeAsString(), out _);
             foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
 
@@ -637,6 +638,67 @@ namespace AVMTradeReporterTests.Security
 
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Null);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { SecondTinyPoolAddress }));
+        }
+
+        [Test]
+        public async Task AStart_FromRedis_AlsoRemovesInvalidRecordsOnlyElasticsearchHolds()
+        {
+            // stage / Voi load from Redis; a junk document only in Elasticsearch would otherwise survive every start
+            var config = new AppConfiguration();
+            config.Redis.Enabled = true;
+            var prefix = config.Redis.KeyPrefix;
+            var real = new PoolModel { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec };
+            var redis = new Mock<StackExchange.Redis.IDatabase>();
+            redis.Setup(r => r.Multiplexer).Returns(new Mock<StackExchange.Redis.IConnectionMultiplexer>().Object);
+            redis.Setup(r => r.KeyTypeAsync(prefix + "index", It.IsAny<StackExchange.Redis.CommandFlags>())).ReturnsAsync(StackExchange.Redis.RedisType.Set);
+            redis.Setup(r => r.KeyExistsAsync(prefix + "index", It.IsAny<StackExchange.Redis.CommandFlags>())).ReturnsAsync(true);
+            redis.Setup(r => r.SetMembersAsync(prefix + "index", It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .ReturnsAsync(new StackExchange.Redis.RedisValue[] { BiatecPoolAddress });
+            redis.Setup(r => r.StringGetAsync(It.IsAny<StackExchange.Redis.RedisKey>(), It.IsAny<StackExchange.Redis.CommandFlags>()))
+                .ReturnsAsync((StackExchange.Redis.RedisValue)JsonSerializer.Serialize(real));
+            var options = new OptionsWrapper<AppConfiguration>(config);
+            var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, options, null!, null, null);
+            using var elastic = new FakeElastic(new[] { real, new PoolModel { PoolAddress = "a/b", PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec } });
+            var repository = new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, options, null!, redis.Object, null);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { "a/b" }));
+        }
+
+        private sealed class HangingAlgod : HttpMessageHandler
+        {
+            public int Requests;
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Interlocked.Increment(ref Requests);
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                throw new InvalidOperationException("unreachable");
+            }
+        }
+
+        [Test]
+        public async Task AStart_DoesNotWaitForAHangingAlgod_AndKeepsWhatItCouldNotJudge()
+        {
+            // the start (and the readiness of the pod) waits for the purge: a hanging algod must cost one read timeout, not
+            // one per record or the HTTP client's 100 s
+            var records = Enumerable.Range(0, 20).Select(i => new PoolModel
+            {
+                PoolAddress = Address.ForApplication(5_000_000 + (ulong)i).EncodeAsString(), PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Pact,
+            }).ToList();
+            var algod = new HangingAlgod();
+            using var elastic = new FakeElastic(records);
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(clock.Elapsed, Is.LessThan(TimeSpan.FromSeconds(20)), "the reads run in parallel under a timeout");
+            Assert.That(algod.Requests, Is.EqualTo(records.Count));
+            Assert.That(elastic.DeletedIds, Is.Empty, "no evidence, no delete");
+            foreach (var r in records) Assert.That(repository.GetCachedPool(r.PoolAddress), Is.Not.Null);
         }
 
         [Test]

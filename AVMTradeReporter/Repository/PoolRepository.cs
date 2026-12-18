@@ -105,8 +105,9 @@ namespace AVMTradeReporter.Repository
                 }
 
                 // before anything is derived from the loaded pools (volumes, aggregated pairs, asset prices) and before
-                // they are copied to Redis
-                await PurgeInvalidPoolsAsync(cancellationToken);
+                // they are copied to Redis. When Redis supplied the pools, Elasticsearch was not read: its documents are
+                // checked too, otherwise a record only Elasticsearch holds would survive every start (and stay searchable)
+                await PurgeInvalidPoolsAsync(alsoCheckElasticsearch: redisLoadCount > 0, cancellationToken);
 
                 // Save to Redis for future starts
                 if ((elasticLoadCount > 0 || _redisIndexNeedsRebuild) && _redisDatabase != null && _appConfig.Redis.Enabled)
@@ -164,36 +165,81 @@ namespace AVMTradeReporter.Repository
         /// DELETE /pools/_doc/{id}: a key is arbitrary text, and the id ".." in a path makes that request DELETE /pools/ -
         /// the whole index.
         /// </summary>
-        private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
+        private async Task PurgeInvalidPoolsAsync(bool alsoCheckElasticsearch, CancellationToken cancellationToken)
         {
-            var removed = new List<string>();
+            var candidates = new Dictionary<string, Pool>(StringComparer.Ordinal);
             while (_keysLoadedFromStores.TryDequeue(out var key))
             {
-                if (!_poolsCache.TryGetValue(key, out var pool)) continue;
-                string? reason = null;
+                if (_poolsCache.TryGetValue(key, out var pool)) candidates[key] = pool;
+            }
+            if (alsoCheckElasticsearch)
+            {
+                foreach (var (key, pool) in await ReadElasticsearchPoolKeysAsync(cancellationToken))
+                {
+                    candidates.TryAdd(key, pool);
+                }
+            }
+
+            var reasons = new Dictionary<string, string>(StringComparer.Ordinal);
+            var suspicious = new List<(string Key, Pool Pool, string Violation)>();
+            foreach (var (key, pool) in candidates)
+            {
                 if (!PoolAddressValidator.IsValidAddress(key) || key != pool.PoolAddress)
                 {
-                    reason = "its key is not a pool address";
+                    reasons[key] = "its key is not a pool address";
                 }
-                else if (PoolAddressValidator.GetViolation(pool) is string suspicion)
+                else if (PoolAddressValidator.GetViolation(pool) is string violation)
                 {
                     // a valid address, an application protocol, and not the address of the application
-                    // the chain decides, not the labels of other stored pools (a network with few Tiny pools, or all pools
-                    // of one validator mislabelled, would hide a validator). Such records are rare: one read each.
-                    var isTinyPool = await HoldsTinyPoolStateAsync(key, pool.PoolAppId, cancellationToken);
-                    if (isTinyPool == false)
-                    {
-                        reason = $"it holds the state of application {pool.PoolAppId} under an address that is not that application's";
-                    }
-                    else
-                    {
-                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
-                            key, pool.PoolAppId, pool.Protocol, suspicion, isTinyPool == true ? "it is a Tiny pool with the wrong label" : "algod could not tell whether it is a Tiny pool");
-                    }
+                    suspicious.Add((key, pool, violation));
                 }
-                if (reason == null) continue;
+            }
 
-                _poolsCache.TryRemove(key, out _);
+            // The chain decides whether such a record is a real Tiny pool with the wrong label - not the labels of other
+            // stored pools. The start waits for this, so the reads run in parallel under a per-read and a total budget; a
+            // record that was not judged in time is kept (no evidence, no delete) and checked again at the next start.
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(PurgeAlgodTotalBudget);
+            using var parallel = new SemaphoreSlim(PurgeAlgodParallelism);
+            var verdicts = await Task.WhenAll(suspicious.Select(async c =>
+            {
+                try
+                {
+                    await parallel.WaitAsync(budget.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return (Candidate: c, IsTinyPool: (bool?)null);
+                }
+                try
+                {
+                    return (Candidate: c, IsTinyPool: await HoldsTinyPoolStateAsync(c.Key, c.Pool.PoolAppId, budget.Token));
+                }
+                finally
+                {
+                    parallel.Release();
+                }
+            }));
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var (c, isTinyPool) in verdicts)
+            {
+                if (isTinyPool == false)
+                {
+                    reasons[c.Key] = $"it holds the state of application {c.Pool.PoolAppId} under an address that is not that application's";
+                }
+                else
+                {
+                    _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
+                        c.Key, c.Pool.PoolAppId, c.Pool.Protocol, c.Violation, isTinyPool == true ? "it is a Tiny pool with the wrong label" : "algod could not tell in time whether it is a Tiny pool");
+                }
+            }
+
+            var removed = new List<string>();
+            foreach (var (key, reason) in reasons)
+            {
+                var pool = candidates[key];
+                // only this record: a pool stored meanwhile under the same key is not touched
+                _poolsCache.TryRemove(new KeyValuePair<string, Pool>(key, pool));
                 removed.Add(key);
                 if (removed.Count <= MaxLoggedPurgedPools)
                 {
@@ -255,9 +301,11 @@ namespace AVMTradeReporter.Repository
         {
             var algod = _serviceProvider?.GetService<Algorand.Algod.IDefaultApi>();
             if (algod == null) return null;
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            read.CancelAfter(PurgeAlgodReadTimeout);
             try
             {
-                var info = await algod.AccountApplicationInformationAsync(cancellationToken, address, appId, null);
+                var info = await algod.AccountApplicationInformationAsync(read.Token, address, appId, null);
                 var keys = info?.AppLocalState?.KeyValue;
                 if (keys == null) return false;
                 return keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64A) && keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64B);
@@ -268,15 +316,58 @@ namespace AVMTradeReporter.Repository
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                throw;
+                // the caller's budget: not judged
+                return null;
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "Could not read the local state of {address} in application {appId}", address, appId);
+                _logger.LogWarning("Could not read the local state of {address} in application {appId}: {error}", address, appId, ex.Message);
                 return null;
             }
         }
 
+        /// <summary>
+        /// The document id and the fields the purge judges of every pool document in Elasticsearch, without loading the
+        /// pools - for a start that took its pools from Redis. Empty when Elasticsearch cannot be read (logged): the
+        /// documents are then checked at a later start.
+        /// </summary>
+        private async Task<List<(string Key, Pool Pool)>> ReadElasticsearchPoolKeysAsync(CancellationToken cancellationToken)
+        {
+            var result = new List<(string Key, Pool Pool)>();
+            if (_elasticClient == null) return result;
+            try
+            {
+                var response = await _elasticClient.SearchAsync<Pool>(s => s
+                    .Indices("pools")
+                    .Size(10000)
+                    .SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken);
+                if (!response.IsValidResponse) return result;
+                foreach (var hit in response.Hits)
+                {
+                    if (hit.Id == null) continue;
+                    var pool = hit.Source ?? new Pool();
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) pool.PoolAddress = hit.Id;
+                    result.Add((hit.Id, pool));
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
+            {
+                // no index, no documents
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not read the pool documents of Elasticsearch to check them");
+            }
+            return result;
+        }
+
+        private static readonly TimeSpan PurgeAlgodTotalBudget = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan PurgeAlgodReadTimeout = TimeSpan.FromSeconds(5);
+        private const int PurgeAlgodParallelism = 8;
         private const int PurgeBatchSize = 500;
         private const int MaxLoggedPurgedPools = 50;
 
