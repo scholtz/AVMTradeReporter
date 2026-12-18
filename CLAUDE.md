@@ -618,8 +618,9 @@ each opened a new hole and were taken out again:
   "swap"]`, X opted into it with Tiny-shaped local state, registered a "Tiny" pool with
   made-up assets and reserves. Only the validator writes its local state and only real pools
   opt in, so the application id is the proof. The list is per network, by
-  `AppConfiguration.GenesisId` (mainnet 1002541853 v2 + 552635992 v1.1, testnet 148607000,
-  Voi none), overridable with `AppConfiguration.TinymanValidatorAppIds`; `Program.cs`
+  `AppConfiguration.GenesisId` (every official version, checked on chain - mainnet v2
+  1002541853, v1.1 552635992, v1.0 350338509; testnet v2 148607000, v1.1 62368684, v1.0
+  21580889; Voi none), overridable with `AppConfiguration.TinymanValidatorAppIds`; `Program.cs`
   configures it before anything loads a pool. `PoolAddressValidator.GetViolation` refuses
   other applications, so the events, the processor, the reload endpoint and the start purge
   all follow it. In the start purge, Tiny pool state counts as evidence only in a validator
@@ -628,8 +629,10 @@ each opened a new hole and were taken out again:
   whose application is no validator, are removed without an algod read. One exception: a
   Tiny-labelled record at the escrow of its own application - the deposit receiver of a
   forged swap, or a real Pact / Biatec pool an old event labelled Tiny - is kept when algod
-  shows the application holds Pact / Biatec pool global state (or cannot tell); the refresh
-  relabels it. A new network with Tinyman needs its validator ids here first, or every Tiny
+  shows the application holds every global key the Biatec or Pact processor requires, and
+  relabelled in the cache to that protocol so its processor refreshes it (the Tiny one
+  refuses it, the Pact one cannot read a Biatec pool); kept as it is when algod cannot tell.
+  An application with all those keys is a look-alike, issue #59. A new network with Tinyman needs its validator ids here first, or every Tiny
   pool of it is refused and purged; the start prints the list in force.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
   address, so the address check passes; only the scam rating stands against those (issue #59).

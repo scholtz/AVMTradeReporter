@@ -163,8 +163,9 @@ namespace AVMTradeReporter.Repository
         /// registered from a [pay][call of an own application with the swap argument] group, with reserves its author
         /// chose. Removed without a read, unless it sits at the escrow of its application - the deposit receiver of such a
         /// forged swap, but also where a real Pact / Biatec pool lives that an old event or refresh labelled Tiny: kept
-        /// when algod shows the application holds the global state of a Pact or Biatec pool
-        /// (<see cref="HoldsApplicationPoolStateAsync"/>; the periodic refresh then relabels it), or cannot tell.</item>
+        /// when algod shows the application holds the global state of a Biatec or Pact pool
+        /// (<see cref="GetApplicationPoolProtocolAsync"/>), relabelled in the cache so the processor of that protocol
+        /// refreshes it and stores the label; kept as it is when algod cannot tell.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -222,20 +223,20 @@ namespace AVMTradeReporter.Repository
                 // application it may be an application pool with the wrong label
                 var applicationPoolCandidate = c.Pool.Protocol == DEXProtocol.Tiny && Algorand.Address.ForApplication(appId).EncodeAsString() == c.Key;
                 // anything else can only be a real pool as a Tiny pool of a Tinyman validator (issue #52)
-                if (!applicationPoolCandidate && !TinymanValidators.IsValidator(appId)) return (Candidate: c, IsPool: (bool?)false);
+                if (!applicationPoolCandidate && !TinymanValidators.IsValidator(appId)) return (Candidate: c, IsPool: (bool?)false, Relabel: (DEXProtocol?)null);
                 try
                 {
                     await parallel.WaitAsync(budget.Token);
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return (Candidate: c, IsPool: (bool?)null);
+                    return (Candidate: c, IsPool: (bool?)null, Relabel: (DEXProtocol?)null);
                 }
                 try
                 {
-                    return (Candidate: c, IsPool: applicationPoolCandidate
-                        ? await HoldsApplicationPoolStateAsync(appId, budget.Token)
-                        : await HoldsTinyPoolStateAsync(c.Key, appId, budget.Token));
+                    if (!applicationPoolCandidate) return (Candidate: c, IsPool: await HoldsTinyPoolStateAsync(c.Key, appId, budget.Token), Relabel: (DEXProtocol?)null);
+                    var (isPool, protocol) = await GetApplicationPoolProtocolAsync(appId, budget.Token);
+                    return (Candidate: c, IsPool: isPool, Relabel: protocol);
                 }
                 finally
                 {
@@ -243,8 +244,14 @@ namespace AVMTradeReporter.Repository
                 }
             }));
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (var (c, isPool) in verdicts)
+            foreach (var (c, isPool, relabel) in verdicts)
             {
+                if (relabel is DEXProtocol protocol && _poolsCache.TryGetValue(c.Key, out var cached) && cached.Protocol == DEXProtocol.Tiny)
+                {
+                    // the processor of its protocol refreshes it from now on (and stores the label); the Tiny processor
+                    // refuses it, and the Pact one cannot read a Biatec pool
+                    cached.Protocol = protocol;
+                }
                 if (isPool == false)
                 {
                     reasons[c.Key] = c.Pool.Protocol == DEXProtocol.Tiny
@@ -254,7 +261,7 @@ namespace AVMTradeReporter.Repository
                 else
                 {
                     var why = isPool == null ? "algod could not tell in time whether it is a pool"
-                        : c.Pool.Protocol == DEXProtocol.Tiny ? "it is an application pool with the Tiny label"
+                        : c.Pool.Protocol == DEXProtocol.Tiny ? $"it is a {relabel} pool with the Tiny label - relabelled"
                         : "it is a Tiny pool with the wrong label";
                     _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
                         c.Key, c.Pool.PoolAppId, c.Pool.Protocol, c.Violation, why);
@@ -320,14 +327,16 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// Whether <paramref name="appId"/> holds the global state of a Pact pool (classic, weighted or CLAMM) or of a Biatec
-        /// pool - the keys its pool processor needs first: true / false on an answer from algod (404 = no such application
-        /// = false), null when there is no algod or it failed - no evidence, the caller keeps the record.
+        /// Whether <paramref name="appId"/> holds the global state of a Biatec pool or of a Pact pool (classic, weighted or
+        /// CLAMM) - every key its pool processor requires - and of which: (true, protocol) / (false, null) on an answer from
+        /// algod (404 = no such application = false), (null, null) when there is no algod or it failed - no evidence, the
+        /// caller keeps the record. An application that writes all of them is a look-alike of that protocol's pool, which its
+        /// processor would load from events just the same (issue #59).
         /// </summary>
-        private async Task<bool?> HoldsApplicationPoolStateAsync(ulong appId, CancellationToken cancellationToken)
+        private async Task<(bool? IsPool, DEXProtocol? Protocol)> GetApplicationPoolProtocolAsync(ulong appId, CancellationToken cancellationToken)
         {
             var algod = _serviceProvider?.GetService<Algorand.Algod.IDefaultApi>();
-            if (algod == null) return null;
+            if (algod == null) return (null, null);
             using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             read.CancelAfter(PurgeAlgodReadTimeout);
             try
@@ -335,23 +344,25 @@ namespace AVMTradeReporter.Repository
                 var app = await algod.GetApplicationByIDAsync(read.Token, appId);
                 var keys = app?.Params?.GlobalState?.Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
                 bool Has(params string[] names) => names.All(n => keys.Contains(Convert.ToBase64String(System.Text.Encoding.ASCII.GetBytes(n))));
-                return Has(Processors.PactWeightedPoolHelper.KeyReserveA)
-                    || Has(Processors.PactClammHelper.KeyCurrentPrice)
-                    || Has("A", "B", "LTID", "CONFIG")
-                    || Has("bc", "ab", "bb", "lp");
+                // BiatecPoolProcessor / PactPoolProcessor (its three layouts): the keys each one requires
+                if (Has("bc", "scale", "a", "ab", "b", "bb", "lp", "L", "f", "c", "pMin", "pMax")) return (true, DEXProtocol.Biatec);
+                if (Has(Processors.PactWeightedPoolHelper.KeyReserveA, Processors.PactWeightedPoolHelper.KeyReserveB, Processors.PactWeightedPoolHelper.KeyIssuedLP)
+                    || Has(Processors.PactClammHelper.KeyCurrentPrice, Processors.PactClammHelper.KeyCurrentTick)
+                    || Has("A", "B", "L", "LTID", "CONFIG")) return (true, DEXProtocol.Pact);
+                return (false, null);
             }
             catch (Algorand.ApiException ex) when (ex.StatusCode == 404)
             {
-                return false;
+                return (false, null);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return null;
+                return (null, null);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning("Could not read the global state of application {appId}: {error}", appId, ex.Message);
-                return null;
+                return (null, null);
             }
         }
 

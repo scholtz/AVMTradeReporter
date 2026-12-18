@@ -520,6 +520,8 @@ namespace AVMTradeReporterTests.Security
             public HashSet<(string Address, ulong AppId)> TinyPools { get; } = new();
             /// <summary>Applications whose global state is that of a Biatec pool (GET /v2/applications/{id}).</summary>
             public HashSet<ulong> ApplicationPools { get; } = new();
+            /// <summary>Applications with only a few of the keys of a Biatec pool.</summary>
+            public HashSet<ulong> PartialApplicationPools { get; } = new();
             public bool Fail { get; set; }
             public ConcurrentQueue<string> Paths { get; } = new();
 
@@ -528,7 +530,7 @@ namespace AVMTradeReporterTests.Security
                 var path = request.RequestUri!.AbsolutePath;
                 Paths.Enqueue(path);
                 if (Fail) return Respond(HttpStatusCode.InternalServerError, new Dictionary<string, object> { ["message"] = "unavailable" });
-                foreach (var appId in ApplicationPools)
+                foreach (var appId in ApplicationPools.Concat(PartialApplicationPools))
                 {
                     if (path != $"/v2/applications/{appId}") continue;
                     static Dictionary<string, object> Key(string key) => new()
@@ -542,10 +544,12 @@ namespace AVMTradeReporterTests.Security
                         ["params"] = new Dictionary<string, object>
                         {
                             ["creator"] = TinyPoolAddress,
-                            ["approval-program"] = "",
-                            ["clear-state-program"] = "",
-                            // the keys of a Biatec pool
-                            ["global-state"] = new[] { Key("bc"), Key("ab"), Key("bb"), Key("lp") },
+                            ["approval-program"] = "CoEBQw==",
+                            ["clear-state-program"] = "CoEBQw==",
+                            // the keys of a Biatec pool (BiatecPoolProcessor), or a few of them
+                            ["global-state"] = (PartialApplicationPools.Contains(appId)
+                                ? new[] { "bc", "ab", "bb", "lp" }
+                                : new[] { "bc", "scale", "a", "ab", "b", "bb", "lp", "L", "f", "c", "pMin", "pMax" }).Select(Key).ToArray(),
                         },
                     });
                 }
@@ -1079,8 +1083,8 @@ namespace AVMTradeReporterTests.Security
         [Test]
         public void TheTinymanValidators_ArePerNetwork()
         {
-            Assert.That(TinymanValidators.DefaultsFor("mainnet-v1.0"), Is.EquivalentTo(new ulong[] { 1002541853, 552635992 }));
-            Assert.That(TinymanValidators.DefaultsFor("testnet-v1.0"), Is.EquivalentTo(new ulong[] { 148607000 }));
+            Assert.That(TinymanValidators.DefaultsFor("mainnet-v1.0"), Is.EquivalentTo(new ulong[] { 1002541853, 552635992, 350338509 }));
+            Assert.That(TinymanValidators.DefaultsFor("testnet-v1.0"), Is.EquivalentTo(new ulong[] { 148607000, 62368684, 21580889 }));
             // no Tinyman on Voi, and an unknown network accepts nothing until configured
             Assert.That(TinymanValidators.DefaultsFor("voimain-v1.0"), Is.Empty);
             Assert.That(TinymanValidators.DefaultsFor("somenet-v1.0"), Is.Empty);
@@ -1230,6 +1234,26 @@ namespace AVMTradeReporterTests.Security
 
             Assert.That(repository.GetCachedPool(BiatecPoolAddress), Is.Not.Null);
             Assert.That(elastic.DeletedIds, Is.Empty);
+            // relabelled on evidence, so the Biatec processor refreshes it (the Tiny one refuses it, the Pact one cannot
+            // read it); without evidence, left as it is
+            Assert.That(repository.GetCachedPool(BiatecPoolAddress)!.Protocol, Is.EqualTo(algodFails ? DEXProtocol.Tiny : DEXProtocol.Biatec));
+        }
+
+        [Test]
+        public async Task AStart_RemovesATinyRecordAtItsApplicationsEscrow_WithoutTheFullStateOfAnApplicationPool()
+        {
+            // a forged swap [pay -> escrow(X)][call X "swap"] stored a Tiny record at the escrow of X; a few pool-like
+            // global keys in X are no Biatec / Pact pool the processor could ever refresh
+            var forgedAtEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { forgedAtEscrow });
+            var algod = new LocalStateAlgod();
+            algod.PartialApplicationPools.Add(OtherAppId);
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { OtherPoolAddress }));
         }
 
         [Test]

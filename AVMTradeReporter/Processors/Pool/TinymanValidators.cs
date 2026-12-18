@@ -18,18 +18,25 @@ namespace AVMTradeReporter.Processors.Pool
     {
         public const ulong MainnetV2 = 1002541853;
         public const ulong MainnetV11 = 552635992;
+        public const ulong MainnetV10 = 350338509;
         public const ulong TestnetV2 = 148607000;
+        public const ulong TestnetV11 = 62368684;
+        public const ulong TestnetV10 = 21580889;
 
         private static volatile IReadOnlySet<ulong> _appIds = new HashSet<ulong>(DefaultsFor("mainnet-v1.0"));
 
         /// <summary>
-        /// The known validators of a network: Algorand mainnet v2 and v1.1, testnet v2. Voi and any other network: none
-        /// (no Tinyman deployment), so no Tiny event or pool is accepted there unless configured.
+        /// The official validators of a network, every version, mainnet / testnet (checked on chain: each version has the
+        /// same program on both networks, and the v1 ones share their deployer): v2 1002541853 / 148607000, v1.1
+        /// 552635992 / 62368684, v1.0 350338509 / 21580889. A v1
+        /// pool keeps its reserves under other keys ("s1" / "s2"), which the Tiny processors do not read, so it is never
+        /// registered - listed so that no v1 record is ever taken for a forgery. Voi and any other network: none (no Tinyman
+        /// deployment), so no Tiny event or pool is accepted there unless configured.
         /// </summary>
         public static IReadOnlyCollection<ulong> DefaultsFor(string? genesisId) => genesisId switch
         {
-            "mainnet-v1.0" => new[] { MainnetV2, MainnetV11 },
-            "testnet-v1.0" => new[] { TestnetV2 },
+            "mainnet-v1.0" => new[] { MainnetV2, MainnetV11, MainnetV10 },
+            "testnet-v1.0" => new[] { TestnetV2, TestnetV11, TestnetV10 },
             _ => Array.Empty<ulong>(),
         };
 
