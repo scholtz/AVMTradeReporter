@@ -165,6 +165,13 @@ namespace AVMTradeReporter.Model.Configuration
         /// appsettings.json/ConfigMap.
         /// </summary>
         public string GenesisId { get; set; } = "mainnet-v1.0";
+
+        /// <summary>
+        /// The Tinyman validator applications of this network: a Tiny event or pool of any other application is refused
+        /// (issue #52). Null = the known validators of <see cref="GenesisId"/>
+        /// (<see cref="Processors.Pool.TinymanValidators.DefaultsFor"/>); set it only for a network without defaults.
+        /// </summary>
+        public List<ulong>? TinymanValidatorAppIds { get; set; }
     }
 
     public class RedisConfiguration

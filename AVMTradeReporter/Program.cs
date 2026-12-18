@@ -95,6 +95,8 @@ namespace AVMTradeReporter
 
             // Add Redis
             var appConfig = builder.Configuration.GetSection("AppConfiguration").Get<AppConfiguration>();
+            // before anything loads or judges a pool: the startup purge and every Tiny event check use this list
+            AVMTradeReporter.Processors.Pool.TinymanValidators.Configure(appConfig?.GenesisId ?? new AppConfiguration().GenesisId, appConfig?.TinymanValidatorAppIds);
             if (appConfig?.Redis?.Enabled == true)
             {
                 builder.Services.AddSingleton<IConnectionMultiplexer>(sp =>

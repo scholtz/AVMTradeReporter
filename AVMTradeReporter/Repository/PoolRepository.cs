@@ -157,6 +157,9 @@ namespace AVMTradeReporter.Repository
         /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
         /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
         /// Without an answer from algod the record is kept.</item>
+        /// <item>a Tiny record of an application that is not a Tinyman validator of this network (issue #52): a "pool"
+        /// registered from a [pay][call of an own application with the swap argument] group, with reserves its author
+        /// chose. Tiny state in such an application is no evidence, so no algod read.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -193,9 +196,16 @@ namespace AVMTradeReporter.Repository
                 {
                     reasons[key] = "its key is not a pool address";
                 }
+                else if (pool.Protocol == DEXProtocol.Tiny && pool.PoolAppId != 0 && Algorand.Address.ForApplication(pool.PoolAppId).EncodeAsString() == key)
+                {
+                    // an application pool (Pact / Biatec) at its own escrow carrying the Tiny label: the periodic refresh
+                    // relabels it, it is not a Tiny "pool" of a foreign application (and an application cannot opt into
+                    // itself, so it holds no Tiny state of its own)
+                }
                 else if (PoolAddressValidator.GetViolation(pool) is string violation)
                 {
-                    // a valid address, an application protocol, and not the address of the application
+                    // a valid address, and either an application protocol not at the address of the application, or Tiny of
+                    // an application that is not a Tinyman validator
                     suspicious.Add((key, pool, violation));
                 }
             }
@@ -208,6 +218,9 @@ namespace AVMTradeReporter.Repository
             using var parallel = new SemaphoreSlim(PurgeAlgodParallelism);
             var verdicts = await Task.WhenAll(suspicious.Select(async c =>
             {
+                // Tiny pool state in an application that is not a Tinyman validator proves nothing (issue #52): anyone can
+                // deploy an application - or a copy of the validator program - that writes Tiny-shaped local state
+                if (!TinymanValidators.IsValidator(c.Pool.PoolAppId)) return (Candidate: c, IsTinyPool: (bool?)false);
                 try
                 {
                     await parallel.WaitAsync(budget.Token);
@@ -230,7 +243,9 @@ namespace AVMTradeReporter.Repository
             {
                 if (isTinyPool == false)
                 {
-                    reasons[c.Key] = $"it holds the state of application {c.Pool.PoolAppId} under an address that is not that application's";
+                    reasons[c.Key] = c.Pool.Protocol == DEXProtocol.Tiny && !TinymanValidators.IsValidator(c.Pool.PoolAppId)
+                        ? $"application {c.Pool.PoolAppId} is not a Tinyman validator"
+                        : $"it holds the state of application {c.Pool.PoolAppId} under an address that is not that application's";
                 }
                 else
                 {

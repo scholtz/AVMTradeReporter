@@ -134,9 +134,11 @@ namespace AVMTradeReporter.Services
         /// become a trade of that real pool. Two checks (<see cref="Processors.Pool.PoolAddressValidator"/>):
         /// <list type="bullet">
         /// <item>the address cannot be the escrow of the called application - proves Biatec and Pact events, whose pool
-        /// is the application; a Tiny pool is a logic signature account, only its address format can be checked;</item>
+        /// is the application; a Tiny event must be of a Tinyman validator of this network (issue #52) - a pool is a logic
+        /// signature account whose state only the validator writes, so [pay -> X][call of an own application with the swap
+        /// argument] is not a Tiny trade whatever local state X holds in that application;</item>
         /// <item>the address is that of a known, consistent pool of another application - a cache lookup, no round
-        /// trip; this is what settles a forged Tiny event at a real pool (issue #52 for the rest).</item>
+        /// trip; this is what settles a forged event at a real pool.</item>
         /// </list>
         /// </summary>
         private bool IsEventOfItsPool(DEXProtocol protocol, string? poolAddress, ulong poolAppId, string topTxId)
