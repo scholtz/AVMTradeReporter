@@ -1,4 +1,4 @@
-﻿using Algorand.Algod;
+using Algorand.Algod;
 using AVMTradeReporter.Extensions;
 using AVMTradeReporter.Models.Data.Enums;
 using AVMTradeReporter.Repository;
@@ -49,39 +49,39 @@ namespace AVMTradeReporter.Processors.Pool
             var app = await _algod.GetApplicationByIDAsync(appId);
 
             var config = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64ConfigProvider);
-            if (config == null) throw new Exception("Config is missing in global params");
+            if (config == null) throw new PoolStateMismatchException("Config is missing in global params");
             var configApp = await _algod.GetApplicationByIDAsync(config.Value.Uint);
             if (configApp == null) throw new Exception("Config application not found");
 
             var SCALE = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64Scale);
-            if (SCALE == null) throw new Exception("SCALE is missing in config application");
+            if (SCALE == null) throw new PoolStateMismatchException("SCALE is missing in global params");
             var assetA = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetAId);
-            if (assetA == null) throw new Exception("Asset A is missing in config application");
+            if (assetA == null) throw new PoolStateMismatchException("Asset A is missing in global params");
             var A = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetABalance);
-            if (A == null) throw new Exception("Asset A balance is missing in config application");
+            if (A == null) throw new PoolStateMismatchException("Asset A balance is missing in global params");
             var assetB = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetBId);
-            if (assetB == null) throw new Exception("Asset B is missing in config application");
+            if (assetB == null) throw new PoolStateMismatchException("Asset B is missing in global params");
             var B = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetBBalance);
-            if (B == null) throw new Exception("Asset B balance is missing in config application");
+            if (B == null) throw new PoolStateMismatchException("Asset B balance is missing in global params");
             var LTID = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetLPId);
-            if (LTID == null) throw new Exception("LP Asset ID is missing in config application");
+            if (LTID == null) throw new PoolStateMismatchException("LP Asset ID is missing in global params");
             var L = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64AssetL);
-            if (L == null) throw new Exception("L is missing in config application");
+            if (L == null) throw new PoolStateMismatchException("L is missing in global params");
             var FEE_SCALE = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64FeeScale);
-            if (FEE_SCALE == null) throw new Exception("FEE_SCALE is missing in config application");
+            if (FEE_SCALE == null) throw new PoolStateMismatchException("FEE_SCALE is missing in global params");
 
             var FEE_Protocol = configApp.Params.GlobalState.FirstOrDefault(p => p.Key == Base64FeeScale);
             if (FEE_Protocol == null) throw new Exception("FEE_Protocol is missing in config application");
             var FEE_Protocol_Scale = 1_000_000_000m;
 
             var VerificationClass = app.Params.GlobalState.FirstOrDefault(p => p.Key == Base64VerificationClass);
-            if (VerificationClass == null) throw new Exception("VerificationClass is missing in config application");
+            if (VerificationClass == null) throw new PoolStateMismatchException("VerificationClass is missing in global params");
 
             var pMin = app.Params.GlobalState.FirstOrDefault(p => p.Key == BasepMin);
-            if (pMin == null) throw new Exception("pMin is missing in config application");
+            if (pMin == null) throw new PoolStateMismatchException("pMin is missing in global params");
 
             var pMax = app.Params.GlobalState.FirstOrDefault(p => p.Key == BasepMax);
-            if (pMax == null) throw new Exception("pMax is missing in config application");
+            if (pMax == null) throw new PoolStateMismatchException("pMax is missing in global params");
 
 
             var assetAId = assetA.Value.Uint;

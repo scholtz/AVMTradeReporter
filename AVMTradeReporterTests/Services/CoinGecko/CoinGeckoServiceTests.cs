@@ -1068,10 +1068,13 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             Assert.That(pools.Loads, Is.EqualTo(2));
         }
         [Test]
-        public async Task Events_OfATinyApplicationThatIsNotATinymanValidator_GiveTheApplicationUpAtOnce()
+        public async Task Events_TinyEventsOfAnApplicationThatIsNotATinymanValidator_AreSkippedWithoutALoad_ItsOtherEventsStillLoadThePool()
         {
-            // the refusal is about the application (issue #52), not one event's address: no event of it is tried again
-            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
+            // issue #52: a Tiny event of a non-validator away from its escrow is never a pool's - skipped before any load.
+            // The application is not given up: its Biatec events (a real pool an old event labelled Tiny) still register it
+            var escrow = Algorand.Address.ForApplication(424242).EncodeAsString();
+            var onChain = Pool(424242, escrow, 0, 31566704);
+            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { OnChain = onChain };
             foreach (var id in new[] { "FORGED1", "FORGED2" })
             {
                 var forged = Swap(id, 10, id == "FORGED1" ? 1UL : 2UL, 0, appId: 424242);
@@ -1079,14 +1082,17 @@ namespace AVMTradeReporterTests.Services.CoinGecko
                 forged.PoolAddress = "2PIFZW53RHCSFSYMCFUBW4XOCXOMB7XOYQSQ6KGT3KVGJTL4HM6COZRNMM";
                 _source.Trades.Add(forged);
             }
-            _source.Trades.Add(Swap("OK", 10, 3, 0));
+            var real = Swap("REAL", 10, 3, 0, appId: 424242);
+            real.Protocol = DEXProtocol.Biatec;
+            real.PoolAddress = escrow;
+            _source.Trades.Add(real);
             _config.CoinGecko.UnknownPoolLoadAttempts = 10;
             var service = new CoinGeckoService(Options.Create(_config), _tracker, _source, pools, _assets.Object, new ServiceCollection().BuildServiceProvider(), NullLogger<CoinGeckoService>.Instance, _time);
 
             var events = Events(await service.GetEventsJsonAsync(10, 10, default));
 
-            Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-OK" }));
-            Assert.That(pools.Loads, Is.EqualTo(1));
+            Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-REAL" }));
+            Assert.That(pools.LoadedAddresses, Is.EqualTo(new[] { escrow }), "only the Biatec event loaded, at the escrow");
         }
 
         [Test]

@@ -522,6 +522,14 @@ namespace AVMTradeReporterTests.Security
             public HashSet<ulong> ApplicationPools { get; } = new();
             /// <summary>Applications with a few pool-like global keys only (a look-alike no processor can load).</summary>
             public HashSet<ulong> PartialApplicationPools { get; } = new();
+            /// <summary>
+            /// Applications with the full own state of a Biatec pool whose config application (<see cref="BiatecConfigAppId"/>)
+            /// lacks the protocol fee: the Biatec processor fails on that secondary read, not on the pool's own state.
+            /// </summary>
+            public HashSet<ulong> BiatecPoolsWithBrokenConfig { get; } = new();
+            public const ulong BiatecConfigAppId = 5_000_200;
+            /// <summary>The network algod serves (GET /v2/transactions/params).</summary>
+            public string GenesisId { get; set; } = "mainnet-v1.0";
             public bool Fail { get; set; }
             public ConcurrentQueue<string> Paths { get; } = new();
 
@@ -530,6 +538,48 @@ namespace AVMTradeReporterTests.Security
                 var path = request.RequestUri!.AbsolutePath;
                 Paths.Enqueue(path);
                 if (Fail) return Respond(HttpStatusCode.InternalServerError, new Dictionary<string, object> { ["message"] = "unavailable" });
+                if (path == "/v2/transactions/params")
+                {
+                    return Respond(HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["consensus-version"] = "test",
+                        ["fee"] = 0,
+                        ["genesis-hash"] = Convert.ToBase64String(new byte[32]),
+                        ["genesis-id"] = GenesisId,
+                        ["last-round"] = 1,
+                        ["min-fee"] = 1000,
+                    });
+                }
+                if (BiatecPoolsWithBrokenConfig.Count > 0 && path == $"/v2/applications/{BiatecConfigAppId}")
+                {
+                    return Respond(HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["id"] = BiatecConfigAppId,
+                        ["params"] = new Dictionary<string, object> { ["creator"] = TinyPoolAddress, ["approval-program"] = "CoEBQw==", ["clear-state-program"] = "CoEBQw==", ["global-state"] = Array.Empty<object>() },
+                    });
+                }
+                foreach (var appId in BiatecPoolsWithBrokenConfig)
+                {
+                    if (path != $"/v2/applications/{appId}") continue;
+                    static Dictionary<string, object> Uint(string key, ulong value) => new()
+                    {
+                        ["key"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(key)),
+                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = value, ["bytes"] = "" },
+                    };
+                    return Respond(HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["id"] = appId,
+                        ["params"] = new Dictionary<string, object>
+                        {
+                            ["creator"] = TinyPoolAddress,
+                            ["approval-program"] = "CoEBQw==",
+                            ["clear-state-program"] = "CoEBQw==",
+                            ["global-state"] = new[] { Uint("bc", BiatecConfigAppId) }
+                                .Concat(new[] { "scale", "a", "ab", "b", "bb", "lp", "L", "f", "c", "pMin", "pMax" }.Select(k => Uint(k, 1)))
+                                .ToArray(),
+                        },
+                    });
+                }
                 foreach (var appId in ApplicationPools.Concat(PartialApplicationPools))
                 {
                     if (path != $"/v2/applications/{appId}") continue;
@@ -619,7 +669,7 @@ namespace AVMTradeReporterTests.Security
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
             cache.TryRemove(TinyPoolAddress, out _);
             for (ulong i = 0; i < 20; i++) cache.TryRemove(Address.ForApplication(5_000_000 + i).EncodeAsString(), out _);
-            for (ulong i = 0; i < 4; i++) cache.TryRemove(Address.ForApplication(5_000_100 + i).EncodeAsString(), out _);
+            for (ulong i = 0; i < 5; i++) cache.TryRemove(Address.ForApplication(5_000_100 + i).EncodeAsString(), out _);
             foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
 
@@ -1123,10 +1173,15 @@ namespace AVMTradeReporterTests.Security
                 Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, 148607000), Is.Null);
                 Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Not.Null);
 
-                // configured: replaces the defaults
+                // configured: adds to the defaults, never drops one (a list missing a version would delete its pools)
                 TinymanValidators.Configure("mainnet-v1.0", new ulong[] { OtherAppId });
                 Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, OtherAppId), Is.Null);
-                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Not.Null);
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Null);
+                Assert.That(TinymanValidators.GenesisId, Is.EqualTo("mainnet-v1.0"));
+
+                // another network: only what is configured
+                TinymanValidators.Configure("voimain-v1.0", new ulong[] { OtherAppId });
+                Assert.That(TinymanValidators.AppIds, Is.EquivalentTo(new[] { OtherAppId }));
             }
             finally
             {
@@ -1235,8 +1290,80 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress, OtherPoolAddress }));
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
-            // the forged record at a foreign address needs no read; the one at the escrow: can a processor load the pool?
-            Assert.That(algod.Paths.Distinct(), Is.EquivalentTo(new[] { $"/v2/applications/{OtherAppId}" }));
+            // the evidence: the forged address holds Tiny state in no validator - its state in the forger's application
+            // is never consulted
+            Assert.That(algod.Paths, Has.None.EqualTo($"/v2/accounts/{TinyPoolAddress}/applications/{OtherAppId}"));
+            Assert.That(algod.Paths, Has.Some.EqualTo($"/v2/accounts/{TinyPoolAddress}/applications/{TinymanValidators.MainnetV2}"));
+        }
+
+        [Test]
+        public async Task AStart_KeepsATinyRecordOfANonValidator_ThatHoldsTinyStateInAValidator()
+        {
+            // a real Tiny pool whose record carries a wrong application id: the chain shows it is a pool of a validator
+            var wrongId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { wrongId });
+            var algod = new LocalStateAlgod();
+            algod.TinyPools.Add((TinyPoolAddress, TinymanValidators.MainnetV11));
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
+        }
+
+        [Test]
+        public async Task AStart_OnAnotherNetworkThanTheValidatorListIsFor_JudgesNoTinyRecord()
+        {
+            // a deployment without GenesisId falls back to the mainnet list - on testnet that list says nothing
+            var tiny = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            var atEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { tiny, atEscrow });
+            var algod = new LocalStateAlgod { GenesisId = "testnet-v1.0" };
+            algod.PartialApplicationPools.Add(OtherAppId);
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null, "served as before");
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null, "served as before");
+        }
+
+        [Test]
+        public async Task AStart_RemovesATinyRecordAtTheEscrowOfADeletedApplication()
+        {
+            // algod 404 for the application itself: no processor gets a say, nothing lives there any more
+            var atEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { atEscrow });
+            var repository = CreateRepository(elastic.CreateClient(), new LocalStateAlgod());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { OtherPoolAddress }));
+        }
+
+        [Test]
+        public async Task AStart_KeepsATinyRecordAtItsApplicationsEscrow_WhenOnlyASecondaryReadFails()
+        {
+            // a real Biatec pool with an old Tiny label whose config application lacks a key: the Biatec processor fails
+            // on that read (a plain Exception, not the pool's own state) - no evidence; the Pact one refutes, which alone
+            // must not delete it
+            const ulong appId = 5_000_104;
+            var escrow = Address.ForApplication(appId).EncodeAsString();
+            var record = new PoolModel { PoolAddress = escrow, PoolAppId = appId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { record });
+            var algod = new LocalStateAlgod();
+            algod.BiatecPoolsWithBrokenConfig.Add(appId);
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            // the Biatec processor got as far as the config application: the pool's own state was complete
+            Assert.That(algod.Paths, Has.Some.EqualTo($"/v2/applications/{LocalStateAlgod.BiatecConfigAppId}"));
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(escrow), Is.Not.Null, "served as before");
         }
 
         [Test]
@@ -1271,14 +1398,17 @@ namespace AVMTradeReporterTests.Security
             var escrow = Address.ForApplication(appId).EncodeAsString();
             var record = new PoolModel { PoolAddress = escrow, PoolAppId = appId, Protocol = DEXProtocol.Tiny };
             using var elastic = new FakeElastic(new[] { record });
-            HttpMessageHandler algod = algodHangs ? new HangingAlgod() : new LocalStateAlgod { Fail = algodFails };
+            var answering = new LocalStateAlgod { Fail = algodFails };
+            // without processors: the application exists, nothing can tell what it is
+            answering.PartialApplicationPools.Add(appId);
+            HttpMessageHandler algod = algodHangs ? new HangingAlgod() : answering;
             var repository = CreateRepository(elastic.CreateClient(), algod, withProcessors: algodFails || algodHangs);
 
             await repository.InitializeAsync(CancellationToken.None);
 
-            // kept in the stores for the next start, but no longer served: its reserves are in no pair meanwhile
+            // no evidence, no change: kept in the stores and served as before (it may be a real pool with an old label)
             Assert.That(elastic.DeletedIds, Is.Empty);
-            Assert.That(repository.GetCachedPool(escrow), Is.Null);
+            Assert.That(repository.GetCachedPool(escrow), Is.Not.Null);
         }
 
         [Test]
@@ -1299,7 +1429,7 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
-        public async Task AStart_ServesNoTinyRecordWithoutAnApplicationId_ButDeletesNone()
+        public async Task AStart_KeepsATinyRecordWithoutAnApplicationId_AsBefore()
         {
             var withoutId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = 0, Protocol = DEXProtocol.Tiny };
             var real = new PoolModel { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny };
@@ -1309,12 +1439,12 @@ namespace AVMTradeReporterTests.Security
             await repository.InitializeAsync(CancellationToken.None);
 
             Assert.That(elastic.DeletedIds, Is.Empty);
-            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Null);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
         }
 
         [Test]
-        public async Task AStart_WithoutAValidatorList_DeletesNoTinyRecord_ButServesNone()
+        public async Task AStart_WithoutAValidatorList_KeepsEveryTinyRecord_AsBefore()
         {
             // Voi, or a GenesisId nobody configured: an empty list proves nothing about what is stored
             try
@@ -1330,8 +1460,8 @@ namespace AVMTradeReporterTests.Security
                 await repository.InitializeAsync(CancellationToken.None);
 
                 Assert.That(elastic.DeletedIds, Is.Empty);
-                Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Null);
-                Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
+                Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
+                Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null);
             }
             finally
             {
@@ -1354,7 +1484,7 @@ namespace AVMTradeReporterTests.Security
 
             Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Null);
             Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { SecondTinyPoolAddress }));
-            Assert.That(algod.Paths, Is.Empty);
+            Assert.That(algod.Paths, Has.None.EqualTo($"/v2/accounts/{SecondTinyPoolAddress}/applications/{OtherAppId}"));
         }
     }
 }

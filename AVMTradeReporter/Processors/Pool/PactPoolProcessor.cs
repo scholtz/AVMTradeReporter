@@ -1,4 +1,4 @@
-﻿using Algorand.Algod;
+using Algorand.Algod;
 using AVMTradeReporter.Extensions;
 using AVMTradeReporter.Models.Data;
 using AVMTradeReporter.Models.Data.Enums;
@@ -76,17 +76,17 @@ namespace AVMTradeReporter.Processors.Pool
             }
 
             var A = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("A")));
-            if (A == null) throw new Exception("A is missing in global params");
+            if (A == null) throw new PoolStateMismatchException("A is missing in global params");
             var B = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("B")));
-            if (B == null) throw new Exception("B is missing in global params");
+            if (B == null) throw new PoolStateMismatchException("B is missing in global params");
             var L = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("L")));
-            if (L == null) throw new Exception("L is missing in global params");
+            if (L == null) throw new PoolStateMismatchException("L is missing in global params");
             var LTID = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("LTID")));
-            if (LTID == null) throw new Exception("LTID is missing in global params");
+            if (LTID == null) throw new PoolStateMismatchException("LTID is missing in global params");
             var FEE_BPS = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("FEE_BPS")));
             var PACT_FEE_BPS = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("PACT_FEE_BPS")));
             var CONFIG = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("CONFIG")));
-            if (CONFIG == null) throw new Exception("CONFIG is missing in global params");
+            if (CONFIG == null) throw new PoolStateMismatchException("CONFIG is missing in global params");
 
             var CONTRACT_NAME = app.Params.GlobalState.FirstOrDefault(p => p.Key == Convert.ToBase64String(Encoding.ASCII.GetBytes("CONTRACT_NAME")));
             var contractName = CONTRACT_NAME != null ? Encoding.UTF8.GetString(Convert.FromBase64String(CONTRACT_NAME.Value.Bytes)) : "Pact AMM";
@@ -270,17 +270,17 @@ namespace AVMTradeReporter.Processors.Pool
         private async Task<AVMTradeReporter.Models.Data.Pool> LoadWeightedPoolAsync(AVMTradeReporter.Models.Data.Pool? pool, string address, ulong appId, Algorand.Algod.Model.Application app, CancellationToken cancellationToken)
         {
             var reserveA = GetGlobalState(app, PactWeightedPoolHelper.KeyReserveA);
-            if (reserveA == null) throw new Exception("reserve_a is missing in global params");
+            if (reserveA == null) throw new PoolStateMismatchException("reserve_a is missing in global params");
             var reserveB = GetGlobalState(app, PactWeightedPoolHelper.KeyReserveB);
-            if (reserveB == null) throw new Exception("reserve_b is missing in global params");
+            if (reserveB == null) throw new PoolStateMismatchException("reserve_b is missing in global params");
             var issuedLP = GetGlobalState(app, PactWeightedPoolHelper.KeyIssuedLP);
-            if (issuedLP == null) throw new Exception("issued_lp is missing in global params");
+            if (issuedLP == null) throw new PoolStateMismatchException("issued_lp is missing in global params");
             var lpAsset = GetGlobalState(app, "lp_asset");
-            if (lpAsset == null) throw new Exception("lp_asset is missing in global params");
+            if (lpAsset == null) throw new PoolStateMismatchException("lp_asset is missing in global params");
             var assetA = GetGlobalState(app, "asset_a");
-            if (assetA == null) throw new Exception("asset_a is missing in global params");
+            if (assetA == null) throw new PoolStateMismatchException("asset_a is missing in global params");
             var assetB = GetGlobalState(app, "asset_b");
-            if (assetB == null) throw new Exception("asset_b is missing in global params");
+            if (assetB == null) throw new PoolStateMismatchException("asset_b is missing in global params");
             var swapFeeBps = GetGlobalState(app, "swap_fee_bps");
             var protocolFeeBps = GetGlobalState(app, "protocol_fee_bps");
             var managerFeeBps = GetGlobalState(app, "manager_fee_bps");
@@ -376,11 +376,11 @@ namespace AVMTradeReporter.Processors.Pool
         {
             var stateTimestamp = readStartedAt - ReadTimestampSafetyMargin;
             var assetA = GetGlobalState(app, "a");
-            if (assetA == null) throw new Exception("a (asset A id) is missing in global params");
+            if (assetA == null) throw new PoolStateMismatchException("a (asset A id) is missing in global params");
             var assetB = GetGlobalState(app, "b");
-            if (assetB == null) throw new Exception("b (asset B id) is missing in global params");
+            if (assetB == null) throw new PoolStateMismatchException("b (asset B id) is missing in global params");
             var currentPrice = GetGlobalState(app, PactClammHelper.KeyCurrentPrice);
-            if (currentPrice == null) throw new Exception("current_price is missing in global params");
+            if (currentPrice == null) throw new PoolStateMismatchException("current_price is missing in global params");
             var currentTick = GetGlobalState(app, PactClammHelper.KeyCurrentTick);
             var tickSpacing = GetGlobalState(app, "tick_spacing");
             // "d": which side of price 1 the current price is on, decides the orientation of current_price (see TickMath)

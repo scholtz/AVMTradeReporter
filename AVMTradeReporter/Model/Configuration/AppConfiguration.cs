@@ -1,4 +1,4 @@
-﻿using Algorand.Gossip;
+using Algorand.Gossip;
 using Elastic.Clients.Elasticsearch.Inference;
 using AVMTradeReporter.Model.Configuration;
 
@@ -169,7 +169,7 @@ namespace AVMTradeReporter.Model.Configuration
         /// <summary>
         /// The Tinyman validator applications of this network: a Tiny event or pool of any other application is refused
         /// (issue #52). Null = the known validators of <see cref="GenesisId"/>
-        /// (<see cref="Processors.Pool.TinymanValidators.DefaultsFor"/>); set it only for a network without defaults.
+        /// (<see cref="Processors.Pool.TinymanValidators.DefaultsFor"/>); set ids are ADDED to those defaults (a new version, a network without defaults), never replace them.
         /// </summary>
         public List<ulong>? TinymanValidatorAppIds { get; set; }
     }

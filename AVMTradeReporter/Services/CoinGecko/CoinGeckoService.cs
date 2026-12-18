@@ -677,6 +677,16 @@ namespace AVMTradeReporter.Services.CoinGecko
         /// </summary>
         private async Task<bool> TryRegisterUnknownPoolAsync(ulong appId, string address, DEXProtocol protocol, CancellationToken cancellationToken)
         {
+            if (protocol == DEXProtocol.Tiny && !AVMTradeReporter.Processors.Pool.TinymanValidators.IsValidator(appId)
+                && address != Algorand.Address.ForApplication(appId).EncodeAsString())
+            {
+                // issue #52: a "Tiny pool" of an application that is not a validator, away from its escrow - no Tiny event
+                // of it is ever a pool's. Decided from the event alone, before the attempts bookkeeping of the application:
+                // its events of another protocol (a real Pact / Biatec pool) are not affected. At the escrow it may be a
+                // Pact / Biatec pool an old event labelled Tiny: the processor refuses that one event below.
+                _logger.LogDebug("CoinGecko: a Tiny event of application {appId} is skipped - it is not a Tinyman validator", appId);
+                return false;
+            }
             var attemptsKey = "unknown-pool-attempts:" + appId;
             var attempts = _eventsCache.TryGetValue(attemptsKey, out int made) ? made : 0;
             if (attempts >= Math.Max(0, _config.UnknownPoolLoadAttempts)) return false;
@@ -700,17 +710,6 @@ namespace AVMTradeReporter.Services.CoinGecko
                     _logger.LogWarning("CoinGecko: pool {appId} had stored events but was missing from the pool cache - registered it from chain", appId);
                     return true;
                 }
-            }
-            catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex) when (protocol == DEXProtocol.Tiny && !AVMTradeReporter.Processors.Pool.TinymanValidators.IsValidator(appId)
-                && address != Algorand.Address.ForApplication(appId).EncodeAsString())
-            {
-                // about the application, not this event (issue #52): a "Tiny pool" of an application that is not a validator,
-                // away from its escrow, so no event of it is ever a pool's - give it up at once. At the escrow it may be a
-                // Pact / Biatec pool an old event labelled Tiny: only this event is skipped (below), its other events load it
-                _eventsCache.Remove(triedKey);
-                _eventsCache.Set(attemptsKey, Math.Max(0, _config.UnknownPoolLoadAttempts), new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
-                _logger.LogWarning("CoinGecko: the events of application {appId} are skipped - {violation}", appId, ex.Message);
-                return false;
             }
             catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
             {
