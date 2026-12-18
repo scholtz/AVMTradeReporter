@@ -49,6 +49,8 @@ namespace AVMTradeReporterTests.Repository
             public ConcurrentQueue<string> SearchBodies { get; } = new();
             /// <summary>The point-in-time page (1-based) answered with a 503.</summary>
             public int? FailingPage { get; set; }
+            /// <summary>Every point-in-time page from this one (1-based) on is answered with a 503.</summary>
+            public int? FailingFromPage { get; set; }
             /// <summary>The point-in-time page (1-based) answered 200 with one failed shard and half of its documents.</summary>
             public int? ShardFailurePage { get; set; }
             private int _pagesServed;
@@ -165,7 +167,7 @@ namespace AVMTradeReporterTests.Repository
                     var after = root.TryGetProperty("search_after", out var sa) ? sa[0].GetInt32() : -1;
                     var page = _sources.Select((s, i) => (i, s)).Where(p => p.i > after).Take(size).ToList();
                     var pageNumber = Interlocked.Increment(ref _pagesServed);
-                    if (pageNumber == FailingPage)
+                    if (pageNumber == FailingPage || pageNumber >= FailingFromPage)
                     {
                         status = 503;
                         body = "{\"error\":{\"type\":\"search_phase_execution_exception\",\"reason\":\"all shards failed\"},\"status\":503}";
@@ -336,7 +338,33 @@ namespace AVMTradeReporterTests.Repository
         }
 
         private static AssetRepository Assets(PagingElastic elastic) =>
-            new(null!, new LoggerFactory().CreateLogger<AssetRepository>(), elasticClient: elastic.CreateClient());
+            new(null!, new LoggerFactory().CreateLogger<AssetRepository>(), elasticClient: elastic.CreateClient())
+            {
+                SnapshotLoadRetryDelays = new[] { TimeSpan.Zero, TimeSpan.Zero },
+            };
+
+        [Test]
+        public async Task AnAssetHydrationWithOneFailedPage_IsReadAgain_AndComplete()
+        {
+            // the hydration runs once per start: a blip must not leave the pod without a token list
+            using var elastic = new PagingElastic("assets", Docs(MainnetSizedCount)) { FailingPage = 2 };
+
+            var snapshots = await Assets(elastic).LoadSnapshotsFromElasticsearchAsync(CancellationToken.None);
+
+            Assert.That(snapshots, Has.Count.EqualTo(MainnetSizedCount));
+        }
+
+        [Test]
+        public async Task AnAssetHydrationAgainstAMissingIndex_IsEmpty_WithoutRetrying()
+        {
+            const string missing = "{\"error\":{\"root_cause\":[{\"type\":\"index_not_found_exception\",\"reason\":\"no such index [assets]\",\"index\":\"assets\"}],\"type\":\"index_not_found_exception\",\"reason\":\"no such index [assets]\",\"index\":\"assets\"},\"status\":404}";
+            using var elastic = new PagingElastic("assets", Docs(3)) { PitAnswer = (404, missing) };
+
+            var snapshots = await Assets(elastic).LoadSnapshotsFromElasticsearchAsync(CancellationToken.None);
+
+            Assert.That(snapshots, Is.Empty);
+            Assert.That(elastic.Requests.Count(r => r.StartsWith("POST /assets/_pit", StringComparison.Ordinal)), Is.EqualTo(1));
+        }
 
         [Test]
         public async Task TheAssetHydration_ReadsEverySnapshot()
@@ -352,11 +380,12 @@ namespace AVMTradeReporterTests.Repository
         public async Task AnAssetHydrationWhoseSecondPageFails_HydratesNothing_NotAPartialSet()
         {
             // a partial set would be written to Redis, and every later start would trust Redis over Elasticsearch
-            using var elastic = new PagingElastic("assets", Docs(MainnetSizedCount)) { FailingPage = 2 };
+            using var elastic = new PagingElastic("assets", Docs(MainnetSizedCount)) { FailingFromPage = 2 };
 
             var snapshots = await Assets(elastic).LoadSnapshotsFromElasticsearchAsync(CancellationToken.None);
 
             Assert.That(snapshots, Is.Empty);
+            Assert.That(elastic.Requests.Count(r => r.StartsWith("POST /assets/_pit", StringComparison.Ordinal)), Is.EqualTo(3), "three attempts");
         }
 
         [Test]
