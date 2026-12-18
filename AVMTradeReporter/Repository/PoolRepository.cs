@@ -147,8 +147,10 @@ namespace AVMTradeReporter.Repository
         /// it holds the state of that application under a foreign address - a copy of that application's pool. No event
         /// is ever applied to such a record and no processor refreshes it, so keeping it would keep stale reserves in a
         /// pair for good. If the address is a real pool (a Tiny pool), its next event registers it properly.
-        /// Exception: the application is a Tiny validator (the application id of the pools labelled Tiny) - then the
-        /// record is a real Tiny pool carrying the wrong label, which the events and the periodic refresh correct.</item>
+        /// Exception: the record is a real Tiny pool carrying the wrong label (its application id is then the Tiny
+        /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
+        /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
+        /// Without an answer from algod the record is kept.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -164,8 +166,6 @@ namespace AVMTradeReporter.Repository
         /// </summary>
         private async Task PurgeInvalidPoolsAsync(CancellationToken cancellationToken)
         {
-            // the application of a Tiny pool is the Tiny validator - an id many pools share, and no pool itself
-            var tinyValidatorIds = _poolsCache.Values.Where(p => p.Protocol == DEXProtocol.Tiny && p.PoolAppId != 0).Select(p => p.PoolAppId).ToHashSet();
             var removed = new List<string>();
             while (_keysLoadedFromStores.TryDequeue(out var key))
             {
@@ -178,14 +178,17 @@ namespace AVMTradeReporter.Repository
                 else if (PoolAddressValidator.GetViolation(pool) is string suspicion)
                 {
                     // a valid address, an application protocol, and not the address of the application
-                    if (tinyValidatorIds.Contains(pool.PoolAppId))
+                    // the chain decides, not the labels of other stored pools (a network with few Tiny pools, or all pools
+                    // of one validator mislabelled, would hide a validator). Such records are rare: one read each.
+                    var isTinyPool = await HoldsTinyPoolStateAsync(key, pool.PoolAppId, cancellationToken);
+                    if (isTinyPool == false)
                     {
-                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: the application is a Tiny validator",
-                            key, pool.PoolAppId, pool.Protocol, suspicion);
+                        reason = $"it holds the state of application {pool.PoolAppId} under an address that is not that application's";
                     }
                     else
                     {
-                        reason = $"it holds the state of application {pool.PoolAppId} under an address that is not that application's";
+                        _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
+                            key, pool.PoolAppId, pool.Protocol, suspicion, isTinyPool == true ? "it is a Tiny pool with the wrong label" : "algod could not tell whether it is a Tiny pool");
                     }
                 }
                 if (reason == null) continue;
@@ -240,6 +243,37 @@ namespace AVMTradeReporter.Repository
                 {
                     _logger.LogError(ex, "Failed to remove {count} invalid pool records from Elasticsearch", batch.Length);
                 }
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="address"/> holds the local state of a Tiny pool in <paramref name="appId"/>: true / false
+        /// on an answer from algod (404 = not opted in = false), null when there is no algod or it failed - no evidence,
+        /// the caller keeps the record.
+        /// </summary>
+        private async Task<bool?> HoldsTinyPoolStateAsync(string address, ulong appId, CancellationToken cancellationToken)
+        {
+            var algod = _serviceProvider?.GetService<Algorand.Algod.IDefaultApi>();
+            if (algod == null) return null;
+            try
+            {
+                var info = await algod.AccountApplicationInformationAsync(cancellationToken, address, appId, null);
+                var keys = info?.AppLocalState?.KeyValue;
+                if (keys == null) return false;
+                return keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64A) && keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64B);
+            }
+            catch (Algorand.ApiException ex) when (ex.StatusCode == 404)
+            {
+                return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not read the local state of {address} in application {appId}", address, appId);
+                return null;
             }
         }
 

@@ -567,9 +567,10 @@ each opened a new hole and were taken out again:
   the state of that application under a foreign address - a copy of its pool; no event is
   applied to it and no processor refreshes it, so it would keep stale reserves in a pair for
   good. If the address is a real Tiny pool, its next event registers it properly. One
-  exception: the application id is a Tiny validator (the id the pools labelled Tiny share) -
-  that is a real Tiny pool with the wrong label (the label of a stored pool is not evidence),
-  kept and corrected by its events and the refresh. No event rewrites or evicts a record.
+  exception: algod shows Tiny pool state of the address in that application - a real Tiny
+  pool with the wrong label (the label of a stored pool is not evidence), kept and corrected
+  by its events and the refresh. Without an answer from algod the record is kept: removed
+  only on evidence. No event rewrites or evicts a record.
   The stores are cleaned in batches of 500: the start waits for this.
 - **Never build a store command from a stored key without thinking what else it can name.**
   The purge deletes from Elasticsearch with a delete-by-query on `ids`: the client leaves

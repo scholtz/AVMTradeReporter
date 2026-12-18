@@ -487,8 +487,8 @@ namespace AVMTradeReporterTests.Security
             {
                 new() { PoolAddress = BiatecPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
                 new() { PoolAddress = TinyPoolAddress, PoolAppId = 1002541853, Protocol = DEXProtocol.Tiny },
-                // a valid address that is not the escrow of its application, but the application is the Tiny validator (the
-                // id of the Tiny pool above): a real Tiny pool an event relabelled Pact. Kept - the label is not evidence
+                // a valid address that is not the escrow of its application, but algod shows Tiny pool state of the
+                // address in that application: a real Tiny pool an event relabelled Pact. Kept - the label is not evidence
                 new() { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Pact },
                 // a copy of the real Biatec pool above under another VALID address (the reload endpoint took any string)
                 new() { PoolAddress = OtherPoolAddress, PoolAppId = BiatecAppId, Protocol = DEXProtocol.Biatec },
@@ -499,11 +499,59 @@ namespace AVMTradeReporterTests.Security
             return pools;
         }
 
-        private static PoolRepository CreateRepository(ElasticsearchClient client)
+        /// <summary>
+        /// An algod that answers the local state of an account in an application: Tiny pool state for the given
+        /// (address, application) pairs, 404 for everything else, or a 500 for every request.
+        /// </summary>
+        private sealed class LocalStateAlgod : HttpMessageHandler
+        {
+            public HashSet<(string Address, ulong AppId)> TinyPools { get; } = new();
+            public bool Fail { get; set; }
+            public ConcurrentQueue<string> Paths { get; } = new();
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                Paths.Enqueue(path);
+                if (Fail) return Respond(HttpStatusCode.InternalServerError, new Dictionary<string, object> { ["message"] = "unavailable" });
+                foreach (var (address, appId) in TinyPools)
+                {
+                    if (path != $"/v2/accounts/{address}/applications/{appId}") continue;
+                    static Dictionary<string, object> Uint(string key, ulong value) => new()
+                    {
+                        ["key"] = key,
+                        ["value"] = new Dictionary<string, object> { ["type"] = 2, ["uint"] = value, ["bytes"] = "" },
+                    };
+                    return Respond(HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["round"] = 1,
+                        ["app-local-state"] = new Dictionary<string, object>
+                        {
+                            ["id"] = appId,
+                            ["schema"] = new Dictionary<string, object> { ["num-uint"] = 16, ["num-byte-slice"] = 0 },
+                            ["key-value"] = new[] { Uint(TinyPoolProcessor.Base64A, 7), Uint(TinyPoolProcessor.Base64B, 5) },
+                        },
+                    });
+                }
+                return Respond(HttpStatusCode.NotFound, new Dictionary<string, object> { ["message"] = "account application info not found" });
+            }
+
+            private static Task<HttpResponseMessage> Respond(HttpStatusCode status, object body) =>
+                Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json") });
+        }
+
+        private static PoolRepository CreateRepository(ElasticsearchClient client, HttpMessageHandler? algod = null)
         {
             var logger = new LoggerFactory().CreateLogger<PoolRepository>();
             var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, Options.Create(new AppConfiguration()), null!, null, null);
-            return new PoolRepository(client, logger, null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), null!, null, null);
+            IServiceProvider services = null!;
+            if (algod != null)
+            {
+                var collection = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
+                Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton<IDefaultApi>(collection, new DefaultApi(new HttpClient(algod) { BaseAddress = new Uri("http://algod.test") }));
+                services = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(collection);
+            }
+            return new PoolRepository(client, logger, null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), services, null, null);
         }
 
         /// <summary>The pool cache is static: nothing of these tests may stay behind for the other test classes.</summary>
@@ -521,7 +569,10 @@ namespace AVMTradeReporterTests.Security
         public async Task AStart_RemovesStoredRecordsThatCannotBeAPool(bool indexIsMissingForDeletes)
         {
             using var elastic = new FakeElastic(StoredPools()) { IndexIsMissingForDeletes = indexIsMissingForDeletes };
-            var repository = CreateRepository(elastic.CreateClient());
+            // algod knows the mislabelled Tiny pool and nothing at the copies' addresses
+            var algod = new LocalStateAlgod();
+            algod.TinyPools.Add((SecondTinyPoolAddress, TinyValidatorAppId));
+            var repository = CreateRepository(elastic.CreateClient(), algod);
 
             await repository.InitializeAsync(CancellationToken.None);
 
@@ -541,6 +592,51 @@ namespace AVMTradeReporterTests.Security
             Assert.That(elastic.DeleteRequests, Is.Empty);
             // in one batch: the start waits for this, and the number of records is whatever callers wrote
             Assert.That(elastic.Requests.Count(r => r.Contains("_delete_by_query")), Is.EqualTo(1));
+        }
+
+        private static PoolModel MislabelledTinyPool() =>
+            // a real Tiny pool labelled Pact, and no loaded Tiny pool tells that its application id is a Tiny validator
+            new() { PoolAddress = SecondTinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Pact };
+
+        [Test]
+        public async Task AStart_KeepsAMislabelledTinyPool_WhenAlgodShowsItsTinyState()
+        {
+            var algod = new LocalStateAlgod();
+            algod.TinyPools.Add((SecondTinyPoolAddress, TinyValidatorAppId));
+            using var elastic = new FakeElastic(new[] { MislabelledTinyPool() });
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(algod.Paths, Has.Member($"/v2/accounts/{SecondTinyPoolAddress}/applications/{TinyValidatorAppId}"));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task AStart_KeepsARecordAlgodCannotJudge(bool algodRegistered)
+        {
+            // no evidence, no delete: algod down, or no algod at all
+            using var elastic = new FakeElastic(new[] { MislabelledTinyPool() });
+            var repository = CreateRepository(elastic.CreateClient(), algodRegistered ? new LocalStateAlgod { Fail = true } : null);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
+        }
+
+        [Test]
+        public async Task AStart_RemovesTheCopy_WhenAlgodShowsTheAddressHasNoStateInTheApplication()
+        {
+            using var elastic = new FakeElastic(new[] { MislabelledTinyPool() });
+            var repository = CreateRepository(elastic.CreateClient(), new LocalStateAlgod());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(SecondTinyPoolAddress), Is.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { SecondTinyPoolAddress }));
         }
 
         [Test]
