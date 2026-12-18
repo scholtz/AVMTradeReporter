@@ -687,6 +687,13 @@ namespace AVMTradeReporter.Services.CoinGecko
             try
             {
                 var processor = _poolRepository.GetPoolProcessor(protocol);
+                // A Biatec / Pact pool lives at its application address: derive it rather than trust the stored event (an
+                // event stored before forged events were dropped may name another address - it must not decide for the
+                // application). A Tiny pool's address can only come from the event.
+                if (AVMTradeReporter.Processors.Pool.PoolAddressValidator.IsApplicationEscrowProtocol(protocol))
+                {
+                    address = Algorand.Address.ForApplication(appId).EncodeAsString();
+                }
                 var pool = processor == null || string.IsNullOrEmpty(address) ? null : await processor.LoadPoolAsync(address, appId);
                 if (pool != null && await _poolRepository.StorePoolAsync(pool, true, cancellationToken))
                 {
@@ -696,10 +703,9 @@ namespace AVMTradeReporter.Services.CoinGecko
             }
             catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
             {
-                // not transient: the stored event names an address that is not the pool of its application (a forged group,
-                // stored before such events were dropped). No retry can register it - its events are skipped at once.
-                _eventsCache.Set(attemptsKey, Math.Max(0, _config.UnknownPoolLoadAttempts), new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
-                _logger.LogWarning("CoinGecko: events of application {appId} are skipped - {violation}", appId, ex.Message);
+                // not transient, and about this event's address only (Biatec / Pact addresses are derived above, so this is
+                // a Tiny event with a malformed address): this event is skipped at once, the application is not given up
+                _logger.LogWarning("CoinGecko: an event of application {appId} is skipped - {violation}", appId, ex.Message);
                 return false;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
