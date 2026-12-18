@@ -1011,7 +1011,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
         {
             // a Tiny event with an address the processor refuses for good: a 503 would only delay the range
             var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
-            var forged = Swap("FORGED", 10, 1, 0, appId: 424242);
+            var forged = Swap("FORGED", 10, 1, 0, appId: AVMTradeReporter.Processors.Pool.TinymanValidators.MainnetV2);
             forged.Protocol = DEXProtocol.Tiny;
             forged.PoolAddress = "NOTTHEPOOLOF424242";
             _source.Trades.Add(forged);
@@ -1032,7 +1032,7 @@ namespace AVMTradeReporterTests.Services.CoinGecko
             var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
             foreach (var id in new[] { "FORGED1", "FORGED2" })
             {
-                var forged = Swap(id, 10, id == "FORGED1" ? 1UL : 2UL, 0, appId: 424242);
+                var forged = Swap(id, 10, id == "FORGED1" ? 1UL : 2UL, 0, appId: AVMTradeReporter.Processors.Pool.TinymanValidators.MainnetV2);
                 forged.Protocol = DEXProtocol.Tiny;
                 forged.PoolAddress = "NOTANADDRESS-" + id;
                 _source.Trades.Add(forged);
@@ -1044,6 +1044,55 @@ namespace AVMTradeReporterTests.Services.CoinGecko
 
             Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-OK" }));
             Assert.That(pools.Loads, Is.EqualTo(2));
+        }
+
+        [Test]
+        public async Task Events_AnOldTinyLabelledEventAtAnApplicationsEscrow_DoesNotGiveUpThatApplication()
+        {
+            // a Pact / Biatec pool an old event labelled Tiny: the Tiny load is refused, its other events still load the pool
+            var appEscrow = Algorand.Address.ForApplication(424242).EncodeAsString();
+            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { LoadThrows = new AVMTradeReporter.Processors.Pool.InvalidPoolAddressException("refused") };
+            foreach (var id in new[] { "OLD1", "OLD2" })
+            {
+                var old = Swap(id, 10, id == "OLD1" ? 1UL : 2UL, 0, appId: 424242);
+                old.Protocol = DEXProtocol.Tiny;
+                old.PoolAddress = appEscrow;
+                _source.Trades.Add(old);
+            }
+            _config.CoinGecko.UnknownPoolLoadAttempts = 10;
+            var service = new CoinGeckoService(Options.Create(_config), _tracker, _source, pools, _assets.Object, new ServiceCollection().BuildServiceProvider(), NullLogger<CoinGeckoService>.Instance, _time);
+
+            await service.GetEventsJsonAsync(10, 10, default);
+
+            // each event was tried: the application was not given up on the first
+            Assert.That(pools.Loads, Is.EqualTo(2));
+        }
+        [Test]
+        public async Task Events_TinyEventsOfAnApplicationThatIsNotATinymanValidator_AreSkippedWithoutALoad_ItsOtherEventsStillLoadThePool()
+        {
+            // issue #52: a Tiny event of a non-validator away from its escrow is never a pool's - skipped before any load.
+            // The application is not given up: its Biatec events (a real pool an old event labelled Tiny) still register it
+            var escrow = Algorand.Address.ForApplication(424242).EncodeAsString();
+            var onChain = Pool(424242, escrow, 0, 31566704);
+            var pools = new RegisteringPools(Pool(PoolAppId, "POOLADDR", 0, 31566704)) { OnChain = onChain };
+            foreach (var id in new[] { "FORGED1", "FORGED2" })
+            {
+                var forged = Swap(id, 10, id == "FORGED1" ? 1UL : 2UL, 0, appId: 424242);
+                forged.Protocol = DEXProtocol.Tiny;
+                forged.PoolAddress = "2PIFZW53RHCSFSYMCFUBW4XOCXOMB7XOYQSQ6KGT3KVGJTL4HM6COZRNMM";
+                _source.Trades.Add(forged);
+            }
+            var real = Swap("REAL", 10, 3, 0, appId: 424242);
+            real.Protocol = DEXProtocol.Biatec;
+            real.PoolAddress = escrow;
+            _source.Trades.Add(real);
+            _config.CoinGecko.UnknownPoolLoadAttempts = 10;
+            var service = new CoinGeckoService(Options.Create(_config), _tracker, _source, pools, _assets.Object, new ServiceCollection().BuildServiceProvider(), NullLogger<CoinGeckoService>.Instance, _time);
+
+            var events = Events(await service.GetEventsJsonAsync(10, 10, default));
+
+            Assert.That(events.Select(e => e.GetProperty("txnId").GetString()), Is.EqualTo(new[] { "TOP-REAL" }));
+            Assert.That(pools.LoadedAddresses, Is.EqualTo(new[] { escrow }), "only the Biatec event loaded, at the escrow");
         }
 
         [Test]

@@ -558,9 +558,10 @@ each opened a new hole and were taken out again:
 
 - **Every `LoadPoolAsync` starts with `PoolAddressValidator.EnsureValid`** - before any algod
   read or repository lookup. Biatec and Pact pools are applications: the address must be
-  `Address.ForApplication(appId)`. A Tiny pool is a logic signature account, so only the
-  format (valid address, canonical spelling) can be checked. A new pool processor needs the
-  same first line.
+  `Address.ForApplication(appId)`. A Tiny pool is a logic signature account, so its address
+  is only checked for format (valid address, canonical spelling) - but its application must be
+  a Tinyman validator of this network (see the Tiny rule below). A new pool processor needs
+  the same first line.
 - **The reload endpoint only refreshes a pool the cache already holds, with the application id
   it is stored with** (404 otherwise), through a protocol the pool can be
   (`PoolController.MayReloadAs`: its own, or the Tiny / Pact corrections the periodic refresh
@@ -574,10 +575,10 @@ each opened a new hole and were taken out again:
   with a swap selector]` yields a "trade" of a foreign application at a real pool's address.
   `TransactionProcessor.IsEventOfItsPool` drops such an event before it is registered -
   for the indexer and for the gossip previews alike, so it is never priced, indexed,
-  broadcast or charted: a Biatec / Pact event whose address is not the called application's
-  (for Tiny only the format can be checked), and any event at the address of a known,
-  consistent pool of another application (a cache lookup, no round trip - this is what
-  settles a forged Tiny event at a real pool). Behind it, `PoolRepository.AcceptEventForPool`
+  broadcast or charted: a Biatec / Pact event whose address is not the called application's,
+  a Tiny event of an application that is not a Tinyman validator, and any event at the
+  address of a known, consistent pool of another application (a cache lookup, no round
+  trip). Behind it, `PoolRepository.AcceptEventForPool`
   never applies an event to a pool of another application.
   Checked against 9 000 mainnet trades and 3 000 liquidity events: the event's application
   id always equals the pool's.
@@ -611,8 +612,29 @@ each opened a new hole and were taken out again:
 - **`PoolRepository` is one instance** (`Program.cs`: `IPoolRepository` resolves the concrete
   singleton). Two registrations meant two instances, and the second ran the whole
   initialisation - reload, purge, algod checks - on the first trade it stored.
-- Not covered: a look-alike contract. A Tiny pool's application is not checked against the
-  Tinyman validators (issue #52); only the scam rating stands against those.
+- **A Tiny pool is a pool of a Tinyman validator, nothing else** (issue #52,
+  `TinymanValidators`). The Tiny processors read the reserves from the local delta of
+  whatever application was called with `swap`, so `[pay -> X][call of my own app with
+  "swap"]`, X opted into it with Tiny-shaped local state, registered a "Tiny" pool with
+  made-up assets and reserves. Only the validator writes its local state and only real pools
+  opt in, so the application id is the proof. The list is per network, by
+  `AppConfiguration.GenesisId` (every official version, checked on chain - mainnet v2
+  1002541853, v1.1 552635992, v1.0 350338509; testnet v2 148607000, v1.1 62368684, v1.0
+  21580889; Voi none); `AppConfiguration.TinymanValidatorAppIds` ADDS to those defaults, it
+  can never drop one. `Program.cs` configures it before anything loads a pool and prints it.
+  `PoolAddressValidator.GetViolation` refuses other applications, so the events, the
+  processor, the reload endpoint and the CoinGecko unknown-pool loader (which skips such a
+  Tiny event before its per-application attempts bookkeeping) all follow it.
+- **Stored Tiny records are not judged by the validator list at start** (`PurgeInvalidPoolsAsync`
+  skips Tiny records with a valid key). #52 stops new ones at ingest only; the records stored
+  before (mainnet: OGB5PTID..., the escrow of the lending-pool router 1385499515 - the only
+  one as of 2026-12-18; testnet: 4 of 771952088, a copy of the validator program by another
+  creator) are tracked in issue #61, whose body lists the requirements an evidence-based
+  cleanup must meet (11 review rounds of a general purge kept finding deletion bugs - don't
+  re-add one casually). A new network with Tinyman needs its validator ids configured first,
+  or every Tiny pool of it is refused at ingest.
+- Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
+  address, so the address check passes; only the scam rating stands against those (issue #59).
 
 Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
 

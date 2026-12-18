@@ -1045,5 +1045,142 @@ namespace AVMTradeReporterTests.Security
 
             Assert.That(trades, Is.Empty);
         }
+
+        [Test]
+        public void TheTinymanValidators_ArePerNetwork()
+        {
+            Assert.That(TinymanValidators.DefaultsFor("mainnet-v1.0"), Is.EquivalentTo(new ulong[] { 1002541853, 552635992, 350338509 }));
+            Assert.That(TinymanValidators.DefaultsFor("testnet-v1.0"), Is.EquivalentTo(new ulong[] { 148607000, 62368684, 21580889 }));
+            // no Tinyman on Voi, and an unknown network accepts nothing until configured
+            Assert.That(TinymanValidators.DefaultsFor("voimain-v1.0"), Is.Empty);
+            Assert.That(TinymanValidators.DefaultsFor("somenet-v1.0"), Is.Empty);
+            // until configured (tests, tools): the list of AppConfiguration's default network, Algorand mainnet
+            Assert.That(TinymanValidators.AppIds, Is.EquivalentTo(TinymanValidators.DefaultsFor(new AppConfiguration().GenesisId)));
+        }
+
+        [Test]
+        public void TheTinymanValidators_FollowTheConfiguredNetwork()
+        {
+            try
+            {
+                TinymanValidators.Configure("voimain-v1.0", null);
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Not.Null, "the mainnet validator id on another network is somebody else's application");
+
+                TinymanValidators.Configure("testnet-v1.0", null);
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, 148607000), Is.Null);
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Not.Null);
+
+                // configured: adds to the defaults, never drops one (a list missing a version would delete its pools)
+                TinymanValidators.Configure("mainnet-v1.0", new ulong[] { OtherAppId });
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, OtherAppId), Is.Null);
+                Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, TinyValidatorAppId), Is.Null);
+
+                // another network: only what is configured
+                TinymanValidators.Configure("voimain-v1.0", new ulong[] { OtherAppId });
+                Assert.That(TinymanValidators.AppIds, Is.EquivalentTo(new[] { OtherAppId }));
+            }
+            finally
+            {
+                TinymanValidators.Configure("mainnet-v1.0", null);
+            }
+        }
+
+        [Test]
+        public void ATinyPoolOfAnotherApplication_IsAViolation()
+        {
+            Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, OtherAppId), Is.EqualTo($"application {OtherAppId} is not a Tinyman validator"));
+            Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, 0), Is.Not.Null);
+            // the mainnet "Tiny" pool of application 1385499515: a Tinyman deployer's application, but not a validator
+            Assert.That(PoolAddressValidator.GetViolation(DEXProtocol.Tiny, TinyPoolAddress, 1385499515), Is.Not.Null);
+            Assert.That(PoolAddressValidator.GetViolation(new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny }), Is.Not.Null);
+            // an event of another application is not applied to a Tiny record stored without an application id
+            var withoutId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = 0, Protocol = DEXProtocol.Tiny };
+            Assert.That(PoolAddressValidator.GetEventViolation(withoutId, DEXProtocol.Tiny, TinyPoolAddress, OtherAppId), Is.Not.Null);
+        }
+
+        [TestCase(TxState.Confirmed)]
+        [TestCase(TxState.TxPool)]
+        public async Task ATinyEventOfAnApplicationThatIsNotATinymanValidator_IsNotRegistered(TxState state)
+        {
+            // an address no known pool has: before, nothing but the address format was checked
+            var processor = new AVMTradeReporter.Services.TransactionProcessor(new LoggerFactory().CreateLogger<AVMTradeReporter.Services.TransactionProcessor>(), new Mock<IPoolRepository>().Object);
+            var stub = new StubSwapProcessor();
+            processor.swapProcessors.Clear();
+            processor.swapProcessors["aa"] = stub;
+            var call = new Algorand.Algod.Model.Transactions.SignedTransaction
+            {
+                Tx = new Algorand.Algod.Model.Transactions.ApplicationNoopTransaction { ApplicationArgs = new List<byte[]> { new byte[] { 0xAA } } },
+            };
+            var trades = new DummyTradeService();
+            async Task Process(ulong appId)
+            {
+                stub.Result = new AVMTradeReporter.Models.Data.Trade { TxId = "T", TopTxId = "TOP", Protocol = DEXProtocol.Tiny, PoolAddress = SecondTinyPoolAddress, PoolAppId = appId };
+                await processor.ProcessTransaction(call, null, null, null, null, "TOP", new Address(), state, trades, new DummyLiquidityService(), CancellationToken.None);
+            }
+
+            await Process(OtherAppId);
+            Assert.That(trades.trades, Is.Empty);
+
+            await Process(TinyValidatorAppId);
+            Assert.That(trades.trades, Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public async Task ABlockOfTinySwapsOfAnOwnApplication_RegistersNoTrade()
+        {
+            // the real swap processor and the real Tiny-shaped local delta, 293 x 128 of them: each was a "Tiny" trade
+            var block = AVMTradeReporterTests.Performance.InnerTransactionFanOutPerformanceTests.DexSelectorFanOutBlock(777733854);
+            var processor = new AVMTradeReporter.Services.TransactionProcessor(new LoggerFactory().CreateLogger<AVMTradeReporter.Services.TransactionProcessor>());
+            var trades = new DummyTradeService();
+
+            var failed = await processor.ProcessBlock(block, trades, new DummyLiquidityService(), CancellationToken.None);
+
+            Assert.That(failed, Is.Empty);
+            Assert.That(trades.trades, Is.Empty);
+        }
+
+        [Test]
+        public async Task TheTinyProcessor_RefusesAnApplicationThatIsNotATinymanValidator_BeforeAnyReadOrWrite()
+        {
+            var algod = new Mock<IDefaultApi>(MockBehavior.Strict);
+            var repository = new Mock<IPoolRepository>(MockBehavior.Strict);
+            var processor = CreateProcessor(DEXProtocol.Tiny, algod.Object, repository.Object);
+
+            await Assert.ThatAsync(() => processor.LoadPoolAsync(TinyPoolAddress, OtherAppId), Throws.TypeOf<InvalidPoolAddressException>());
+
+            algod.VerifyNoOtherCalls();
+            repository.VerifyNoOtherCalls();
+        }
+
+        [Test]
+        public async Task Reload_OfATinyPoolOfAnApplicationThatIsNotATinymanValidator_IsABadRequest()
+        {
+            // even when such a record is known (registered before this check): the endpoint must not refresh it
+            var (controller, processor) = CreateController(new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny });
+
+            var result = await controller.Reload(DEXProtocol.Tiny, OtherAppId, TinyPoolAddress);
+
+            Assert.That(StatusOf(result), Is.EqualTo(400));
+            Assert.That(processor.Calls, Is.Empty);
+        }
+
+        [Test]
+        public async Task AStart_KeepsStoredTinyRecordsOfApplicationsThatAreNotTinymanValidators_AsBefore()
+        {
+            // issue #52 stops new ones at ingest; the stored ones are left exactly as they were until issue #61 cleans them
+            // up on chain evidence - the purge must not judge them by the validator list
+            var forged = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            var atEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(new[] { forged, atEscrow });
+            var algod = new LocalStateAlgod();
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(elastic.DeletedIds, Is.Empty);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
+            Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null);
+            Assert.That(algod.Paths, Is.Empty, "not even read");
+        }
     }
 }

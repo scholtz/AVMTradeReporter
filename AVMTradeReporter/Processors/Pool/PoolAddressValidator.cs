@@ -11,11 +11,13 @@ namespace AVMTradeReporter.Processors.Pool
     /// is loaded (<see cref="EnsureValid"/>) and before an event is applied to a known pool (<see cref="GetEventViolation"/>):
     /// <list type="bullet">
     /// <item>every protocol: the address is a valid Algorand address;</item>
-    /// <item>Biatec and Pact: the pool is an application and its escrow is the application's own address.</item>
+    /// <item>Biatec and Pact: the pool is an application and its escrow is the application's own address;</item>
+    /// <item>Tiny: the application is a Tinyman validator of this network (<see cref="TinymanValidators"/>, issue #52).</item>
     /// </list>
     /// A Tiny pool is a logic signature account holding local state of the Tiny validator application, so its address
-    /// cannot be derived from the application id; a pool already labelled <see cref="DEXProtocol.Scam"/> keeps the address
-    /// it was stored under. Both get the format check only.
+    /// cannot be derived from the application id: the validator only lets real pools hold that state, so the application
+    /// check is what proves it. A pool already labelled <see cref="DEXProtocol.Scam"/> keeps the address it was stored
+    /// under and gets the format check only.
     /// </summary>
     public static class PoolAddressValidator
     {
@@ -45,13 +47,18 @@ namespace AVMTradeReporter.Processors.Pool
                 if (appId == 0) return "the pool application id is missing";
                 if (Address.ForApplication(appId).EncodeAsString() != address) return $"the pool address is not the address of application {appId}";
             }
+            else if (protocol == DEXProtocol.Tiny && !TinymanValidators.IsValidator(appId))
+            {
+                return $"application {appId} is not a Tinyman validator";
+            }
             return null;
         }
 
         /// <summary>
-        /// Why a stored pool does not look like the pool its label says, or null. Not a reason to delete it: the protocol
-        /// label of a stored pool is not evidence (an event or a fallback refresh may have relabelled a real Tiny pool
-        /// "Pact"), so only <see cref="IsValidAddress"/> decides what a start removes.
+        /// Why a stored pool does not look like the pool its label says, or null. Not by itself a reason to delete it: the
+        /// protocol label of a stored pool is not evidence (an event or a fallback refresh may have relabelled a real Tiny
+        /// pool "Pact"), so a start removes such a record only on algod's evidence. Stored Tiny records of applications that
+        /// are not Tinyman validators (issue #52) are not judged at start at all (issue #61).
         /// </summary>
         public static string? GetViolation(AVMTradeReporter.Models.Data.Pool pool)
         {
@@ -72,7 +79,7 @@ namespace AVMTradeReporter.Processors.Pool
             {
                 return $"the event is of application {eventPoolAppId}, the pool is application {pool.PoolAppId}";
             }
-            return IsApplicationEscrowProtocol(eventProtocol) ? GetViolation(eventProtocol, eventPoolAddress, eventPoolAppId) : null;
+            return IsApplicationEscrowProtocol(eventProtocol) || eventProtocol == DEXProtocol.Tiny ? GetViolation(eventProtocol, eventPoolAddress, eventPoolAppId) : null;
         }
 
         /// <summary>

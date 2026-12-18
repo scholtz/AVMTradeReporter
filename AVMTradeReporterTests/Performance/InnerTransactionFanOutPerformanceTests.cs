@@ -67,9 +67,10 @@ namespace AVMTradeReporterTests.Performance
 
         /// <summary>
         /// The same fan-out, but each inner call carries a DEX selector (Tiny "swap") after a payment, with Tiny-shaped local
-        /// state, so every one of them gets as far as building a trade - and taking its transaction id (issue #56).
+        /// state, so every one of them gets as far as building a trade - and taking its transaction id (issue #56) - when
+        /// <paramref name="poolAppId"/> is a Tinyman validator.
         /// </summary>
-        private static Algorand.Algod.Model.CertifiedBlock DexSelectorFanOutBlock()
+        internal static Algorand.Algod.Model.CertifiedBlock DexSelectorFanOutBlock(ulong poolAppId)
         {
             var sender = new Address("2PIFZW53RHCSFSYMCFUBW4XOCXOMB7XOYQSQ6KGT3KVGJTL4HM6COZRNMM");
             var block = new Algorand.Algod.Model.Block { Round = 69790842, GenesisId = "testnet-v1.0", GenesisHash = new byte[32], Transactions = new List<SignedTransaction>() };
@@ -81,7 +82,7 @@ namespace AVMTradeReporterTests.Performance
                     inner.Add(new SignedTransaction { Tx = new PaymentTransaction { Sender = sender, Receiver = sender, Amount = 1 } });
                     inner.Add(new SignedTransaction
                     {
-                        Tx = new ApplicationNoopTransaction { Sender = sender, ApplicationId = 777733854, ApplicationArgs = new List<byte[]> { Convert.FromHexString("73776170"), new byte[] { (byte)i } } },
+                        Tx = new ApplicationNoopTransaction { Sender = sender, ApplicationId = poolAppId, ApplicationArgs = new List<byte[]> { Convert.FromHexString("73776170"), new byte[] { (byte)i } } },
                         Detail = new SignedTransactionDetail
                         {
                             LocalDelta = new Dictionary<ulong, Dictionary<object, ValueDelta>>
@@ -104,7 +105,8 @@ namespace AVMTradeReporterTests.Performance
         [Test]
         public async Task BlockOfCallsWithHundredsOfDexSelectorInnerCalls_IsProcessedInSeconds()
         {
-            var block = DexSelectorFanOutBlock();
+            // the Tinyman validator: an event of any other application is dropped before a trade is built (issue #52)
+            var block = DexSelectorFanOutBlock(AVMTradeReporter.Processors.Pool.TinymanValidators.MainnetV2);
             var processor = new TransactionProcessor(NullLogger<TransactionProcessor>.Instance);
             var trades = new CountingTradeService();
 
