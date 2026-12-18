@@ -47,6 +47,11 @@ namespace AVMTradeReporterTests.Repository
             public ConcurrentQueue<string> PitIdsSearched { get; } = new();
             public ConcurrentQueue<string> PitIdsClosed { get; } = new();
             public ConcurrentQueue<string> SearchBodies { get; } = new();
+            /// <summary>The point-in-time page (1-based) answered with a 503.</summary>
+            public int? FailingPage { get; set; }
+            /// <summary>The point-in-time page (1-based) answered 200 with one failed shard and half of its documents.</summary>
+            public int? ShardFailurePage { get; set; }
+            private int _pagesServed;
 
             public PagingElastic(string index, IReadOnlyList<Dictionary<string, object>> sources)
             {
@@ -98,7 +103,7 @@ namespace AVMTradeReporterTests.Repository
                 return await reader.ReadToEndAsync();
             }
 
-            private string Hits(IEnumerable<(int Position, Dictionary<string, object> Source)> page, string? pitId)
+            private string Hits(IEnumerable<(int Position, Dictionary<string, object> Source)> page, string? pitId, int failedShards = 0)
             {
                 var hits = page.Select(p => new Dictionary<string, object>
                 {
@@ -112,7 +117,7 @@ namespace AVMTradeReporterTests.Repository
                 {
                     ["took"] = 1,
                     ["timed_out"] = false,
-                    ["_shards"] = new Dictionary<string, object> { ["total"] = 1, ["successful"] = 1, ["skipped"] = 0, ["failed"] = 0 },
+                    ["_shards"] = new Dictionary<string, object> { ["total"] = 2, ["successful"] = 2 - failedShards, ["skipped"] = 0, ["failed"] = failedShards },
                     ["hits"] = new Dictionary<string, object>
                     {
                         ["total"] = new Dictionary<string, object> { ["value"] = Math.Min(_sources.Count, 10_000), ["relation"] = _sources.Count > 10_000 ? "gte" : "eq" },
@@ -158,9 +163,23 @@ namespace AVMTradeReporterTests.Repository
                     PitIdsSearched.Enqueue(root.GetProperty("pit").GetProperty("id").GetString()!);
                     var size = root.GetProperty("size").GetInt32();
                     var after = root.TryGetProperty("search_after", out var sa) ? sa[0].GetInt32() : -1;
-                    var page = _sources.Select((s, i) => (i, s)).Where(p => p.i > after).Take(size);
-                    // Elasticsearch may hand out a new id with any page: the next page must use it
-                    body = Hits(page, "pit-" + Interlocked.Increment(ref _pitGeneration));
+                    var page = _sources.Select((s, i) => (i, s)).Where(p => p.i > after).Take(size).ToList();
+                    var pageNumber = Interlocked.Increment(ref _pagesServed);
+                    if (pageNumber == FailingPage)
+                    {
+                        status = 503;
+                        body = "{\"error\":{\"type\":\"search_phase_execution_exception\",\"reason\":\"all shards failed\"},\"status\":503}";
+                    }
+                    else if (pageNumber == ShardFailurePage)
+                    {
+                        // what a 200 with allow_partial_search_results looks like: fewer documents, one failed shard
+                        body = Hits(page.Take(page.Count / 2), "pit-" + Interlocked.Increment(ref _pitGeneration), failedShards: 1);
+                    }
+                    else
+                    {
+                        // Elasticsearch may hand out a new id with any page: the next page must use it
+                        body = Hits(page, "pit-" + Interlocked.Increment(ref _pitGeneration));
+                    }
                 }
                 else if (path == $"/{_index}/_search")
                 {
@@ -260,12 +279,13 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(pages, Has.All.Contains("_source_includes=name"));
         }
 
-        [TestCase(400, "{\"error\":{\"type\":\"illegal_argument_exception\",\"reason\":\"unsupported\"},\"status\":400}")]
-        [TestCase(500, "{\"error\":{\"type\":\"exception\",\"reason\":\"boom\"},\"status\":500}")]
-        [TestCase(200, "{}")]
-        public async Task ReadAll_WithoutAPointInTime_FallsBackToTheSingleSearch(int status, string body)
+        [TestCase(400)]
+        [TestCase(405)]
+        [TestCase(501)]
+        public async Task ReadAll_OnAClusterWithoutPointsInTime_FallsBackToTheSingleSearch(int status)
         {
             // never less than what every caller loaded before: one plain search
+            var body = $"{{\"error\":{{\"type\":\"illegal_argument_exception\",\"reason\":\"unsupported\"}},\"status\":{status}}}";
             using var elastic = new PagingElastic("docs", Docs(MainnetSizedCount)) { PitAnswer = (status, body) };
             Exception? reported = null;
 
@@ -274,6 +294,56 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(reported, Is.Not.Null);
             Assert.That(hits, Has.Count.EqualTo(10_000));
             Assert.That(elastic.PitIdsClosed, Is.Empty);
+        }
+
+        [TestCase(500, "{\"error\":{\"type\":\"exception\",\"reason\":\"boom\"},\"status\":500}")]
+        [TestCase(503, "{\"error\":{\"type\":\"exception\",\"reason\":\"busy\"},\"status\":503}")]
+        [TestCase(429, "{\"error\":{\"type\":\"es_rejected_execution_exception\",\"reason\":\"queue full\"},\"status\":429}")]
+        [TestCase(200, "{}")]
+        public async Task ReadAll_ATransientFailureOpeningThePointInTime_IsThrown_NotA10000Fallback(int status, string body)
+        {
+            // a "successful" load of the first 10 000 would never be retried: the load must fail and be retried instead
+            using var elastic = new PagingElastic("docs", Docs(MainnetSizedCount)) { PitAnswer = (status, body) };
+            var fellBack = false;
+
+            await Assert.CatchAsync(() => ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, onFallback: _ => fellBack = true));
+
+            Assert.That(fellBack, Is.False);
+            Assert.That(elastic.Requests.Any(r => r.StartsWith("POST /docs/_search", StringComparison.Ordinal)), Is.False, "no single-search fallback");
+        }
+
+        [Test]
+        public async Task ReadAll_AsksForNoPartialResults_AndAFailedShardFailsThePage()
+        {
+            using var elastic = new PagingElastic("docs", Docs(25)) { ShardFailurePage = 2 };
+
+            var ex = await Assert.CatchAsync(() => ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, pageSize: 10));
+
+            Assert.That(ex!.Message, Does.Contain("shard"));
+            Assert.That(elastic.Requests.Where(r => r.StartsWith("POST /_search", StringComparison.Ordinal)), Has.All.Contains("allow_partial_search_results=false"));
+            Assert.That(elastic.PitIdsClosed, Has.Count.EqualTo(1), "the point in time is closed after a failure too");
+        }
+
+        [Test]
+        public async Task ReadAll_AFailedPage_IsThrown()
+        {
+            using var elastic = new PagingElastic("docs", Docs(25)) { FailingPage = 2 };
+
+            await Assert.CatchAsync(() => ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, pageSize: 10));
+
+            Assert.That(elastic.PitIdsClosed, Has.Count.EqualTo(1));
+        }
+
+        [Test]
+        public async Task ReadAll_BestEffort_ReturnsWhatWasRead_AndReportsTheFailedPage()
+        {
+            using var elastic = new PagingElastic("docs", Docs(25)) { FailingPage = 2 };
+            Exception? reported = null;
+
+            var hits = await ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, pageSize: 10, onFallback: ex => reported = ex, bestEffort: true);
+
+            Assert.That(hits, Has.Count.EqualTo(10), "the first page");
+            Assert.That(reported, Is.Not.Null);
         }
 
         [Test]
@@ -303,18 +373,37 @@ namespace AVMTradeReporterTests.Repository
             foreach (var address in PoolAddresses()) cache.TryRemove(address, out _);
         }
 
-        [Test]
-        public async Task AStart_LoadsEveryPool_NotTheFirst10000()
-        {
-            var pools = Enumerable.Range(0, MainnetSizedCount).Select(i => new Dictionary<string, object>
+        private static List<Dictionary<string, object>> MainnetSizedPools() =>
+            Enumerable.Range(0, MainnetSizedCount).Select(i => new Dictionary<string, object>
             {
                 ["poolAddress"] = Address.ForApplication(FirstAppId + (ulong)i).EncodeAsString(),
                 ["poolAppId"] = FirstAppId + (ulong)i,
                 ["protocol"] = DEXProtocol.Biatec.ToString(),
             }).ToList();
-            using var elastic = new PagingElastic("pools", pools);
+
+        private static PoolRepository Repository(PagingElastic elastic)
+        {
             var aggregated = new AggregatedPoolRepository(null!, new LoggerFactory().CreateLogger<AggregatedPoolRepository>(), null!, Options.Create(new AppConfiguration()), null!, null, null);
-            var repository = new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), null!, null, null);
+            return new PoolRepository(elastic.CreateClient(), new LoggerFactory().CreateLogger<PoolRepository>(), null!, aggregated, new OptionsWrapper<AppConfiguration>(new AppConfiguration()), null!, null, null);
+        }
+
+        [Test]
+        public async Task AStart_WhoseSecondPageFails_IsAFailedLoad_NotAPartialSuccess()
+        {
+            // a failed load is retried (PoolRepository.FailedLoadRetryInterval); 5 000 pools reported as "loaded" would not be
+            using var elastic = new PagingElastic("pools", MainnetSizedPools()) { FailingPage = 2 };
+            var repository = Repository(elastic);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.PoolLoadSucceeded, Is.False);
+        }
+
+        [Test]
+        public async Task AStart_LoadsEveryPool_NotTheFirst10000()
+        {
+            using var elastic = new PagingElastic("pools", MainnetSizedPools());
+            var repository = Repository(elastic);
 
             await repository.InitializeAsync(CancellationToken.None);
 

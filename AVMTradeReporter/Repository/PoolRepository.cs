@@ -559,7 +559,6 @@ namespace AVMTradeReporter.Repository
                     _keysLoadedFromStores.Enqueue(poolId);
                     loadedCount++;
                 }
-                _logger.LogInformation("Loaded {count} pools from Elasticsearch", loadedCount);
                 return loadedCount;
             }
             catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
