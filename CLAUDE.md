@@ -625,32 +625,14 @@ each opened a new hole and were taken out again:
   `PoolAddressValidator.GetViolation` refuses other applications, so the events, the
   processor, the reload endpoint and the CoinGecko unknown-pool loader (which skips such a
   Tiny event before its per-application attempts bookkeeping) all follow it.
-- **The start purge deletes only on chain evidence; otherwise everything works as before.**
-  Nothing is judged by the validator list unless algod serves the network it was configured
-  for (`GET /v2/transactions/params` genesis id; a deployment without GenesisId falls back to
-  the mainnet list). Unconfirmed (Voi, wrong network, algod down) or a Tiny record without
-  an application id: every Tiny record is kept and served exactly as before. With a confirmed
-  list, a non-validator Tiny record (or an application-protocol record at a foreign address)
-  is deleted only when algod shows the address holds Tiny pool state in NO validator (state in
-  any other application is no evidence: testnet 771952088 is a copy of the validator program
-  by another creator). If it does hold state in validator X but the record names another
-  application, the record is deleted and the pool re-registered from chain under X
-  (`ReregisterTinyPoolsAsync`): the Tiny processor never rewrites an application id, so the
-  wrong record would otherwise stay stale for good. A non-validator Tiny record at its own application's escrow - the
-  deposit receiver of a forged swap (mainnet: OGB5PTID... is the escrow of the lending-pool
-  router 1385499515, the only such record on mainnet as of 2026-12-18), or a real Pact /
-  Biatec pool an old event labelled Tiny - is decided by the real Biatec / Pact processors
-  right after the cache is marked initialized, still inside the awaited start
-  (`VerifyApplicationPoolsLabelledTinyAsync`; the processors read through the repository, so
-  inside the purge they would wait for the initialization running them). A load that
-  succeeds relabels and stores the pool; it is deleted only when the application is gone
-  (algod 404) or both processors throw `PoolStateMismatchException` - the pool's OWN state
-  lacks a key. Throw that type only for the pool application's own state; a secondary read
-  (Biatec config application, assets, boxes) must throw anything else. Anything undecided is
-  kept and served (deliberate: hiding it could drop a real pool's reserves from its pair).
-  The processors' per-application load lock is static: a load hung on algod holds it for
-  good (tests use their own application ids for that case). A new network with Tinyman
-  needs its validator ids configured first, or every Tiny pool of it is refused.
+- **Stored Tiny records are not judged by the validator list at start** (`PurgeInvalidPoolsAsync`
+  skips Tiny records with a valid key). #52 stops new ones at ingest only; the records stored
+  before (mainnet: OGB5PTID..., the escrow of the lending-pool router 1385499515 - the only
+  one as of 2026-12-18; testnet: 4 of 771952088, a copy of the validator program by another
+  creator) are tracked in issue #61, whose body lists the requirements an evidence-based
+  cleanup must meet (11 review rounds of a general purge kept finding deletion bugs - don't
+  re-add one casually). A new network with Tinyman needs its validator ids configured first,
+  or every Tiny pool of it is refused at ingest.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
   address, so the address check passes; only the scam rating stands against those (issue #59).
 

@@ -24,7 +24,6 @@ namespace AVMTradeReporter.Processors.Pool
         public const ulong TestnetV10 = 21580889;
 
         private static volatile IReadOnlySet<ulong> _appIds = new HashSet<ulong>(DefaultsFor("mainnet-v1.0"));
-        private static volatile string _genesisId = "mainnet-v1.0";
 
         /// <summary>
         /// The official validators of a network, every version, mainnet / testnet (checked on chain: each version has the
@@ -43,24 +42,17 @@ namespace AVMTradeReporter.Processors.Pool
 
         /// <summary>
         /// The <see cref="DefaultsFor"/> the network plus <paramref name="configured"/>: a configured list adds validators
-        /// (a new Tinyman version, another network) but can never drop a default one - the start-up cleanup deletes the
-        /// Tiny records of applications that are not listed, so a list missing a version must not exist.
+        /// (a new Tinyman version, another network) but can never drop a default one - a list missing a version would refuse every
+        /// pool of that version.
         /// </summary>
         public static void Configure(string? genesisId, IEnumerable<ulong>? configured)
         {
             var appIds = new HashSet<ulong>(DefaultsFor(genesisId));
             if (configured != null) appIds.UnionWith(configured.Where(id => id != 0));
             _appIds = appIds;
-            _genesisId = genesisId ?? string.Empty;
         }
 
         public static IReadOnlySet<ulong> AppIds => _appIds;
-
-        /// <summary>
-        /// The network the list was configured for. Nothing is deleted on the list unless algod serves this network
-        /// (a deployment without GenesisId falls back to the mainnet list - on another network that list says nothing).
-        /// </summary>
-        public static string GenesisId => _genesisId;
 
         public static bool IsValidator(ulong appId) => appId != 0 && _appIds.Contains(appId);
     }
