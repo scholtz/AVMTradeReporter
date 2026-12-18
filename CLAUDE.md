@@ -633,7 +633,10 @@ each opened a new hole and were taken out again:
   list, a non-validator Tiny record (or an application-protocol record at a foreign address)
   is deleted only when algod shows the address holds Tiny pool state in NO validator (state in
   any other application is no evidence: testnet 771952088 is a copy of the validator program
-  by another creator). A non-validator Tiny record at its own application's escrow - the
+  by another creator). If it does hold state in validator X but the record names another
+  application, the record is deleted and the pool re-registered from chain under X
+  (`ReregisterTinyPoolsAsync`): the Tiny processor never rewrites an application id, so the
+  wrong record would otherwise stay stale for good. A non-validator Tiny record at its own application's escrow - the
   deposit receiver of a forged swap (mainnet: OGB5PTID... is the escrow of the lending-pool
   router 1385499515, the only such record on mainnet as of 2026-12-18), or a real Pact /
   Biatec pool an old event labelled Tiny - is decided by the real Biatec / Pact processors

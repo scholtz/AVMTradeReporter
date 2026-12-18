@@ -38,6 +38,8 @@ namespace AVMTradeReporter.Repository
         private readonly SemaphoreSlim _initializationSemaphore = new(1, 1);
         /// <summary>Set aside by the purge for <see cref="VerifyApplicationPoolsLabelledTinyAsync"/>.</summary>
         private readonly ConcurrentQueue<(string Key, Pool Pool)> _applicationPoolsLabelledTiny = new();
+        /// <summary>Set aside by the purge for <see cref="ReregisterTinyPoolsAsync"/>: (address, its validator).</summary>
+        private readonly ConcurrentQueue<(string Key, ulong Validator)> _tinyPoolsToReregister = new();
         private volatile bool _isInitialized = false;
         // Set only when the pool load got an authoritative answer: Elasticsearch (the source of truth) answered - an absent
         // 'pools' index counts, nothing was ever stored - or Redis returned pools. An EMPTY Redis proves nothing (it is only a cache). The loaders swallow their errors and return 0, so
@@ -128,6 +130,7 @@ namespace AVMTradeReporter.Repository
                 _isInitialized = true;
                 // needs the repository open (the processors read through it), so after the flag - still inside the start
                 await VerifyApplicationPoolsLabelledTinyAsync(cancellationToken);
+                await ReregisterTinyPoolsAsync(cancellationToken);
                 _logger.LogInformation("PoolRepository initialization completed. Total pools in memory: {count}", _poolsCache.Count);
 
                 // Update pool volumes
@@ -159,7 +162,9 @@ namespace AVMTradeReporter.Repository
         /// pair for good. If the address is a real pool (a Tiny pool), its next event registers it properly.
         /// Exception: the record is a real Tiny pool carrying the wrong label - algod shows the address holds Tiny pool
         /// state in a Tinyman validator (<see cref="IsTinyPoolAsync"/>); the events and the periodic refresh correct the
-        /// label. Tiny state in any other application is no evidence (issue #52: anyone can deploy an application, or a
+        /// label. When the record names another application than that validator, no event or refresh can correct it (the
+        /// Tiny processor never rewrites an application id): it is replaced by the pool registered from chain under its
+        /// validator (<see cref="ReregisterTinyPoolsAsync"/>). Tiny state in any other application is no evidence (issue #52: anyone can deploy an application, or a
         /// copy of the validator program, that writes such state). Without an answer from algod the record is kept.</item>
         /// <item>a Tiny record of an application that is not a Tinyman validator of this network (issue #52): a "pool"
         /// registered from a [pay][call of an own application with the swap argument] group, with reserves its author
@@ -252,11 +257,12 @@ namespace AVMTradeReporter.Repository
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
-                    return (Candidate: c, IsPool: (bool?)null);
+                    return (Candidate: c, IsPool: (bool?)null, InApplication: 0UL);
                 }
                 try
                 {
-                    return (Candidate: c, IsPool: await IsTinyPoolAsync(c.Key, c.Pool.PoolAppId, tinyListConfirmed, budget.Token));
+                    var (isPool, inApplication) = await IsTinyPoolAsync(c.Key, c.Pool.PoolAppId, tinyListConfirmed, budget.Token);
+                    return (Candidate: c, IsPool: isPool, InApplication: inApplication);
                 }
                 finally
                 {
@@ -264,13 +270,21 @@ namespace AVMTradeReporter.Repository
                 }
             }));
             cancellationToken.ThrowIfCancellationRequested();
-            foreach (var (c, isPool) in verdicts)
+            foreach (var (c, isPool, inApplication) in verdicts)
             {
                 if (isPool == false)
                 {
                     reasons[c.Key] = c.Pool.Protocol == DEXProtocol.Tiny
                         ? $"application {c.Pool.PoolAppId} is not a Tinyman validator"
                         : $"it holds the state of application {c.Pool.PoolAppId} under an address that is not that application's";
+                }
+                else if (isPool == true && inApplication != c.Pool.PoolAppId)
+                {
+                    // a real Tiny pool of validator X under a record naming another application: no event of X is ever
+                    // applied to it (the application ids differ) and the Tiny processor never rewrites the id - the record
+                    // is replaced by one registered from chain under X once the cache is up
+                    reasons[c.Key] = $"its address is a Tiny pool of validator {inApplication}, not of application {c.Pool.PoolAppId} - re-registered from chain";
+                    _tinyPoolsToReregister.Enqueue((c.Key, inApplication));
                 }
                 else
                 {
@@ -501,7 +515,7 @@ namespace AVMTradeReporter.Repository
         /// otherwise any) - false only when every one answered no. Without one (Voi, another network, algod down): as before
         /// the list existed, Tiny pool state in the record's own application. Null: algod could not tell, the record is kept.
         /// </summary>
-        private async Task<bool?> IsTinyPoolAsync(string address, ulong appId, bool validatorListConfirmed, CancellationToken cancellationToken)
+        private async Task<(bool? IsPool, ulong InApplication)> IsTinyPoolAsync(string address, ulong appId, bool validatorListConfirmed, CancellationToken cancellationToken)
         {
             IEnumerable<ulong> applications = !validatorListConfirmed || TinymanValidators.IsValidator(appId)
                 ? new[] { appId }
@@ -510,10 +524,53 @@ namespace AVMTradeReporter.Repository
             foreach (var application in applications)
             {
                 var holds = await HoldsTinyPoolStateAsync(address, application, cancellationToken);
-                if (holds == true) return true;
+                if (holds == true) return (true, application);
                 if (holds == null) undecided = true;
             }
-            return undecided ? null : false;
+            return (undecided ? null : false, 0);
+        }
+
+        /// <summary>
+        /// Registers the Tiny pools whose stored record named another application than their validator (removed by
+        /// <see cref="PurgeInvalidPoolsAsync"/>) afresh from chain, under the validator - the Tiny processor never rewrites
+        /// a record's application id, so the old record could not have been corrected in place. Best effort, bounded like
+        /// the other start-up reads: a pool not loaded now is registered by its next event.
+        /// </summary>
+        private async Task ReregisterTinyPoolsAsync(CancellationToken cancellationToken)
+        {
+            var pools = new List<(string Key, ulong Validator)>();
+            while (_tinyPoolsToReregister.TryDequeue(out var pool)) pools.Add(pool);
+            if (pools.Count == 0) return;
+            var processor = GetPoolProcessor(DEXProtocol.Tiny);
+            if (processor == null) return;
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(PurgeAlgodTotalBudget);
+            using var parallel = new SemaphoreSlim(PurgeAlgodParallelism);
+            await Task.WhenAll(pools.Select(async p =>
+            {
+                try
+                {
+                    await parallel.WaitAsync(budget.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+                try
+                {
+                    await processor.LoadPoolAsync(p.Key, p.Validator).WaitAsync(PurgeAlgodReadTimeout, budget.Token);
+                    _logger.LogWarning("Tiny pool {poolKey} re-registered from chain under its validator {validator}", p.Key, p.Validator);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogWarning("Tiny pool {poolKey} could not be re-registered under its validator {validator} now, its next event registers it: {error}", p.Key, p.Validator, ex.Message);
+                }
+                finally
+                {
+                    parallel.Release();
+                }
+            }));
+            cancellationToken.ThrowIfCancellationRequested();
         }
 
         /// <summary>

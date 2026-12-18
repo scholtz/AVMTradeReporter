@@ -627,7 +627,14 @@ namespace AVMTradeReporterTests.Security
                         {
                             ["id"] = appId,
                             ["schema"] = new Dictionary<string, object> { ["num-uint"] = 16, ["num-byte-slice"] = 0 },
-                            ["key-value"] = new[] { Uint(TinyPoolProcessor.Base64A, 7), Uint(TinyPoolProcessor.Base64B, 5) },
+                            // a full Tiny v2 pool state (TinyPoolProcessor): ALGO / USDC
+                            ["key-value"] = new[]
+                            {
+                                Uint(TinyPoolProcessor.Base64A, 7), Uint(TinyPoolProcessor.Base64B, 5),
+                                Uint(TinyPoolProcessor.Base64AssetAId, 0), Uint(TinyPoolProcessor.Base64AssetBId, 31566704),
+                                Uint(TinyPoolProcessor.Base64LTID, 77), Uint(TinyPoolProcessor.Base64FEE_BPS, 30),
+                                Uint(TinyPoolProcessor.Base64Tiny_FEE_BPS, 5), Uint(TinyPoolProcessor.AFKey, 0), Uint(TinyPoolProcessor.BFKey, 0),
+                            },
                         },
                     });
                 }
@@ -654,6 +661,7 @@ namespace AVMTradeReporterTests.Security
                     // the real processors over the same algod, reading and storing through this repository
                     Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(collection, _ => new BiatecPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<BiatecPoolProcessor>(), new MockAssetRepository()));
                     Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(collection, _ => new PactPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<PactPoolProcessor>(), new MockAssetRepository()));
+                    Microsoft.Extensions.DependencyInjection.ServiceCollectionServiceExtensions.AddSingleton(collection, _ => new TinyPoolProcessor(api, repository!, new LoggerFactory().CreateLogger<TinyPoolProcessor>(), new MockAssetRepository()));
                 }
                 services = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(collection);
             }
@@ -1296,20 +1304,26 @@ namespace AVMTradeReporterTests.Security
             Assert.That(algod.Paths, Has.Some.EqualTo($"/v2/accounts/{TinyPoolAddress}/applications/{TinymanValidators.MainnetV2}"));
         }
 
-        [Test]
-        public async Task AStart_KeepsATinyRecordOfANonValidator_ThatHoldsTinyStateInAValidator()
+        [TestCase(DEXProtocol.Tiny)]
+        [TestCase(DEXProtocol.Pact)]
+        public async Task AStart_ReplacesARecordNamingAnotherApplication_AtAnAddressThatIsATinyPoolOfAValidator(DEXProtocol label)
         {
-            // a real Tiny pool whose record carries a wrong application id: the chain shows it is a pool of a validator
-            var wrongId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+            // a real Tiny pool of a validator under a record naming another application (a reload copy of issue #50, or a
+            // wrong id): no event of the validator is ever applied to it and no processor rewrites its application id -
+            // kept, it would stay stale for good. Replaced by the pool registered from chain under its validator
+            var wrongId = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = label };
             using var elastic = new FakeElastic(new[] { wrongId });
             var algod = new LocalStateAlgod();
             algod.TinyPools.Add((TinyPoolAddress, TinymanValidators.MainnetV11));
+            algod.PartialApplicationPools.Add(TinymanValidators.MainnetV11);
             var repository = CreateRepository(elastic.CreateClient(), algod);
 
             await repository.InitializeAsync(CancellationToken.None);
 
-            Assert.That(elastic.DeletedIds, Is.Empty);
-            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(new[] { TinyPoolAddress }));
+            var pool = repository.GetCachedPool(TinyPoolAddress);
+            Assert.That(pool, Is.Not.Null, "re-registered from chain");
+            Assert.That((pool!.PoolAppId, pool.Protocol, pool.AssetIdB), Is.EqualTo((TinymanValidators.MainnetV11, DEXProtocol.Tiny, (ulong?)31566704)));
         }
 
         [Test]
