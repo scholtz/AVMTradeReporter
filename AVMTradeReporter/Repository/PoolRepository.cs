@@ -342,12 +342,11 @@ namespace AVMTradeReporter.Repository
             if (_elasticClient == null) return result;
             try
             {
-                var response = await _elasticClient.SearchAsync<Pool>(s => s
-                    .Indices("pools")
-                    .Size(10000)
-                    .SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken);
-                if (!response.IsValidResponse) return result;
-                foreach (var hit in response.Hits)
+                // every document (issue #53): an invalid record beyond the first 10 000 must be judged too
+                var hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools",
+                    s => s.SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken,
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch could not open a point in time on 'pools': checking at most {window} pool documents", ElasticIndexReader.SingleSearchWindow));
+                foreach (var hit in hits)
                 {
                     if (hit.Id == null) continue;
                     var pool = hit.Source ?? new Pool();
@@ -546,34 +545,22 @@ namespace AVMTradeReporter.Repository
                     _logger.LogError("Elasticsearch client is not initialized");
                     return 0;
                 }
-                var searchResponse = await _elasticClient.SearchAsync<Pool>(s => s
-                    .Indices("pools")
-                    .Size(10000), cancellationToken);
-
-                if (searchResponse.IsValidResponse)
+                // every document, not the first 10 000 of one search (issue #53: mainnet had 12 232 pools); an error -
+                // a missing index included - is thrown and handled below
+                var hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools", null, cancellationToken,
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch could not open a point in time on 'pools': loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
+                _backendAnswered = true;
+                int loadedCount = 0;
+                foreach (var pool in hits.Select(h => h.Source))
                 {
-                    _backendAnswered = true;
-                    int loadedCount = 0;
-                    foreach (var pool in searchResponse.Documents)
-                    {
-                        var poolId = GeneratePoolId(pool.PoolAddress);
-                        _poolsCache.TryAdd(poolId, pool);
-                        _keysLoadedFromStores.Enqueue(poolId);
-                        loadedCount++;
-                    }
-
-                    return loadedCount;
+                    if (pool == null) continue;
+                    var poolId = GeneratePoolId(pool.PoolAddress);
+                    _poolsCache.TryAdd(poolId, pool);
+                    _keysLoadedFromStores.Enqueue(poolId);
+                    loadedCount++;
                 }
-
-                // index_not_found (404) = the 'pools' index does not exist yet (a bare 404 from a proxy / wrong URL is NOT an answer): a network without any pool (the index is created by the first one)
-                if (searchResponse.ApiCallDetails.HttpStatusCode == 404 && searchResponse.ElasticsearchServerError?.Error?.Type == "index_not_found_exception")
-                {
-                    _backendAnswered = true;
-                    _logger.LogWarning("Elasticsearch has no 'pools' index yet - no pool has ever been stored");
-                    return 0;
-                }
-                _logger.LogError("Failed to load pools from Elasticsearch: {error}", searchResponse.DebugInformation);
-                return 0;
+                _logger.LogInformation("Loaded {count} pools from Elasticsearch", loadedCount);
+                return loadedCount;
             }
             catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
             {

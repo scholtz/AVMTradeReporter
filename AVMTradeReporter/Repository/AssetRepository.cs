@@ -440,19 +440,10 @@ namespace AVMTradeReporter.Repository
             if (_elasticClient == null) return Array.Empty<AssetSnapshot>();
             try
             {
-                var response = await _elasticClient.SearchAsync<AssetSnapshot>(s => s
-                    .Indices(AssetsIndexName)
-                    .Size(10000), cancellationToken);
-                if (response.IsValidResponse)
-                {
-                    if (response.Documents.Count == 10000)
-                    {
-                        _logger.LogWarning("Asset snapshot hydration hit the 10000 document search window; some assets will be re-fetched on demand");
-                    }
-                    return response.Documents;
-                }
-                _logger.LogWarning("Failed to load asset snapshots from Elasticsearch: {error}", response.DebugInformation);
-                return Array.Empty<AssetSnapshot>();
+                // every document, not the first 10 000 of one search (issue #53)
+                var hits = await ElasticIndexReader.ReadAllAsync<AssetSnapshot>(_elasticClient, AssetsIndexName, null, cancellationToken,
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch could not open a point in time on '{index}': hydrating at most {window} asset snapshots; the rest are re-fetched on demand", AssetsIndexName, ElasticIndexReader.SingleSearchWindow));
+                return hits.Select(h => h.Source).OfType<AssetSnapshot>().ToList();
             }
             catch (Exception ex)
             {

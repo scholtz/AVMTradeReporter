@@ -357,6 +357,16 @@ stale/incomplete Assets-page numbers for however long the O(pairs²) recompute
 took to catch up — with the previous, fully-warm pod already terminated.
 Fixed by awaiting it inline as part of the blocking startup chain.
 
+**Warm means ALL documents, not the first 10 000 (issue #53).** One
+Elasticsearch search returns at most 10 000 hits (`index.max_result_window`),
+and Algorand mainnet passed that with 12 232 pools: every start silently left
+~2 200 pools out of listings, pairs, TVL and prices. A cache that loads a whole
+index must read it with `Repository/ElasticIndexReader.ReadAllAsync` (a point in
+time, `_shard_doc` order, `search_after`; it falls back to the old single search,
+with a warning, only when the cluster cannot open a point in time). Never write
+`.Size(10000)` to "load everything". `ElasticIndexReaderTests` pins the paging
+and the pool load of a start against the real client.
+
 **Rule going forward**: any new repository with a static in-memory cache
 (the `AssetRepository` / `PoolRepository` / `AggregatedPoolRepository`
 pattern) must have its full warmup — including any derived/computed fields,
