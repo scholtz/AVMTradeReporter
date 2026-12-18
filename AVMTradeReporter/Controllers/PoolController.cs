@@ -81,25 +81,73 @@ namespace AVMTradeReporter.Controllers
             }
         }
         /// <summary>
-        /// Get pool statistics
+        /// Refresh a pool the indexer already knows from its on-chain state.
         /// </summary>
-        /// <returns>Pool statistics</returns>
+        /// <remarks>
+        /// The call never creates a pool: pools are registered by the indexer from chain events only. The address and the
+        /// application id must be those of a known pool, otherwise the answer is 404. An address that cannot be the escrow
+        /// of the application (for Biatec and Pact pools the application address) or a protocol that cannot be the known
+        /// pool's is a 400.
+        /// </remarks>
+        /// <param name="protocol">Protocol whose pool processor reads the pool (Pact, Tiny, Biatec)</param>
+        /// <param name="poolId">Application id of the pool</param>
+        /// <param name="poolAddress">Escrow address of the pool</param>
+        /// <returns>The refreshed pool</returns>
+        /// <summary>
+        /// Which processor may read a known pool. Its own protocol's - another one fails on the state layout after its
+        /// algod reads. A pool labelled Scam (no processor) is never relabelled by the protocol it imitates. The stored
+        /// label is not always right though, so the two corrections the periodic refresh makes are allowed here too:
+        /// Tiny and Pact pools are read by each other's processor (old pools were registered under the wrong one), and a
+        /// pool labelled with an application protocol whose address is not the application's can only be a Tiny pool.
+        /// </summary>
+        private static bool MayReloadAs(Pool known, DEXProtocol protocol)
+        {
+            if (known.Protocol == DEXProtocol.Scam || protocol == DEXProtocol.Scam) return false;
+            if (known.Protocol == protocol) return true;
+            if (known.Protocol == DEXProtocol.Tiny && protocol == DEXProtocol.Pact) return true;
+            return protocol == DEXProtocol.Tiny && PoolAddressValidator.GetViolation(known) != null;
+        }
+
         [HttpGet("reload")]
         public async Task<ActionResult<object>> Reload([FromQuery] DEXProtocol protocol, [FromQuery] ulong poolId, [FromQuery] string poolAddress)
         {
             try
             {
+                // Everything below is caller input (any ARC-14 session may call this). Until issue #50 the address went
+                // straight to the processor, which stored the application's state under whatever string was given.
+                var violation = PoolAddressValidator.GetViolation(protocol, poolAddress, poolId);
+                if (violation != null)
+                {
+                    return BadRequest(new { error = "Invalid pool: " + violation });
+                }
+                // A refresh of a known pool only. Registering a pool is the indexer's job: an anonymous call that makes
+                // the API read and store whatever application it names would let anyone add a look-alike contract to a
+                // pair without even a transaction. With the application id of the cached pool, so that one pool's record
+                // can never be filled with the state of another application.
+                var known = _poolRepository.GetCachedPool(poolAddress);
+                if (known == null || known.PoolAppId != poolId)
+                {
+                    return NotFound(new { error = "Pool not found" });
+                }
+                if (!MayReloadAs(known, protocol))
+                {
+                    return BadRequest(new { error = "The pool is not a pool of the given protocol" });
+                }
                 var processor = _poolRepository.GetPoolProcessor(protocol);
                 if (processor == null)
                 {
-                    throw new Exception("Processor not found");
+                    return BadRequest(new { error = "No pool processor for the protocol" });
                 }
                 return Ok(await processor.LoadPoolAsync(poolAddress, poolId));
             }
+            catch (InvalidPoolAddressException ex)
+            {
+                return BadRequest(new { error = "Invalid pool: " + ex.Message });
+            }
             catch (Exception ex) when (!ClientDisconnectMiddleware.IsClientAbort(ex, HttpContext))
             {
-                _logger.LogError(ex, "Failed to get pool statistics");
-                return StatusCode(500, new { error = "Failed to retrieve pool statistics" });
+                _logger.LogError(ex, "Failed to reload pool");
+                return StatusCode(500, new { error = "Failed to reload pool" });
             }
         }
     }

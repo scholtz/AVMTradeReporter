@@ -44,6 +44,12 @@ namespace AVMTradeReporter.Repository
         private DateTimeOffset _lastLoadAttempt = DateTimeOffset.MinValue;
         private static readonly TimeSpan FailedLoadRetryInterval = TimeSpan.FromSeconds(60);
 
+        // Set when the Redis set that lists the pools had to be removed: the loaded pools are written to Redis again
+        private bool _redisIndexNeedsRebuild;
+
+        // Keys the loaders read from Redis / Elasticsearch and that PurgeInvalidPoolsAsync has not checked yet
+        private readonly ConcurrentQueue<string> _keysLoadedFromStores = new();
+
         // Per-pool load locks to prevent duplicate concurrent enrichment
         private static readonly ConcurrentDictionary<string, SemaphoreSlim> _poolLoadSemaphores = new();
 
@@ -91,17 +97,29 @@ namespace AVMTradeReporter.Repository
                 _logger.LogInformation("Loaded {count} pools from Redis", redisLoadCount);
 
                 // If Redis is empty or disabled, load from Elasticsearch
+                var elasticLoadCount = 0;
                 if (redisLoadCount == 0)
                 {
-                    var elasticLoadCount = await LoadPoolsFromElasticsearch(cancellationToken);
+                    elasticLoadCount = await LoadPoolsFromElasticsearch(cancellationToken);
                     _logger.LogInformation("Loaded {count} pools from Elasticsearch", elasticLoadCount);
+                }
 
-                    // Save to Redis for future starts
-                    if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
-                    {
-                        await SaveAllPoolsToRedis(cancellationToken);
-                        _logger.LogInformation("Saved {count} pools to Redis", elasticLoadCount);
-                    }
+                // before anything is derived from the loaded pools (volumes, aggregated pairs, asset prices) and before
+                // they are copied to Redis. When Redis supplied the pools, Elasticsearch was not read: its documents are
+                // checked too, otherwise a record only Elasticsearch holds would survive every start (and stay searchable)
+                await PurgeInvalidPoolsAsync(alsoCheckElasticsearch: redisLoadCount > 0, cancellationToken);
+
+                // the index was no set: the pools came from the key scan (or Elasticsearch), the list is written in one step
+                if (_redisIndexNeedsRebuild && elasticLoadCount == 0)
+                {
+                    await RebuildRedisIndexAsync();
+                }
+
+                // Save to Redis for future starts
+                if (elasticLoadCount > 0 && _redisDatabase != null && _appConfig.Redis.Enabled)
+                {
+                    await SaveAllPoolsToRedis(cancellationToken);
+                    _logger.LogInformation("Saved {count} pools to Redis", _poolsCache.Count);
                 }
 
                 _lastLoadAttempt = DateTimeOffset.UtcNow; // throttle from the END of the attempt: a slow load must not make waiters retry at once
@@ -126,6 +144,237 @@ namespace AVMTradeReporter.Repository
                 _initializationSemaphore.Release();
             }
         }
+
+        /// <summary>
+        /// Removes loaded pool records that cannot be a pool from the cache and from both stores:
+        /// <list type="bullet">
+        /// <item>a record whose key is not an address at all (<see cref="PoolAddressValidator.IsValidAddress"/>);</item>
+        /// <item>a record of an application protocol (Biatec, Pact) under a valid address that is not the application's:
+        /// it holds the state of that application under a foreign address - a copy of that application's pool. No event
+        /// is ever applied to such a record and no processor refreshes it, so keeping it would keep stale reserves in a
+        /// pair for good. If the address is a real pool (a Tiny pool), its next event registers it properly.
+        /// Exception: the record is a real Tiny pool carrying the wrong label (its application id is then the Tiny
+        /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
+        /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
+        /// Without an answer from algod the record is kept.</item>
+        /// </list>
+        /// Such records were written through the reload endpoint when it took the address from the query string
+        /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
+        /// its pair. Only what the loaders just read from the stores is checked (what the processors add later is validated
+        /// by them). Runs on every start, so a record a pod of the previous version wrote back during a rollout is gone
+        /// after the next one. A store that cannot be reached is logged and never fails the start: the records are out of
+        /// this pod's cache either way.
+        ///
+        /// The stores are cleaned in batches - the number of records is whatever was written through the endpoint, and
+        /// the start waits for this. The Elasticsearch delete is a delete-by-query on the document ids, never
+        /// DELETE /pools/_doc/{id}: a key is arbitrary text, and the id ".." in a path makes that request DELETE /pools/ -
+        /// the whole index.
+        /// </summary>
+        private async Task PurgeInvalidPoolsAsync(bool alsoCheckElasticsearch, CancellationToken cancellationToken)
+        {
+            var candidates = new Dictionary<string, Pool>(StringComparer.Ordinal);
+            while (_keysLoadedFromStores.TryDequeue(out var key))
+            {
+                if (_poolsCache.TryGetValue(key, out var pool)) candidates[key] = pool;
+            }
+            if (alsoCheckElasticsearch)
+            {
+                foreach (var (key, pool) in await ReadElasticsearchPoolKeysAsync(cancellationToken))
+                {
+                    candidates.TryAdd(key, pool);
+                }
+            }
+
+            var reasons = new Dictionary<string, string>(StringComparer.Ordinal);
+            var suspicious = new List<(string Key, Pool Pool, string Violation)>();
+            foreach (var (key, pool) in candidates)
+            {
+                if (!PoolAddressValidator.IsValidAddress(key) || key != pool.PoolAddress)
+                {
+                    reasons[key] = "its key is not a pool address";
+                }
+                else if (PoolAddressValidator.GetViolation(pool) is string violation)
+                {
+                    // a valid address, an application protocol, and not the address of the application
+                    suspicious.Add((key, pool, violation));
+                }
+            }
+
+            // The chain decides whether such a record is a real Tiny pool with the wrong label - not the labels of other
+            // stored pools. The start waits for this, so the reads run in parallel under a per-read and a total budget; a
+            // record that was not judged in time is kept (no evidence, no delete) and checked again at the next start.
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            budget.CancelAfter(PurgeAlgodTotalBudget);
+            using var parallel = new SemaphoreSlim(PurgeAlgodParallelism);
+            var verdicts = await Task.WhenAll(suspicious.Select(async c =>
+            {
+                try
+                {
+                    await parallel.WaitAsync(budget.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    return (Candidate: c, IsTinyPool: (bool?)null);
+                }
+                try
+                {
+                    return (Candidate: c, IsTinyPool: await HoldsTinyPoolStateAsync(c.Key, c.Pool.PoolAppId, budget.Token));
+                }
+                finally
+                {
+                    parallel.Release();
+                }
+            }));
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (var (c, isTinyPool) in verdicts)
+            {
+                if (isTinyPool == false)
+                {
+                    reasons[c.Key] = $"it holds the state of application {c.Pool.PoolAppId} under an address that is not that application's";
+                }
+                else
+                {
+                    _logger.LogWarning("Stored pool {poolKey} (application {poolAppId}, {protocol}) is kept although {violation}: {why}",
+                        c.Key, c.Pool.PoolAppId, c.Pool.Protocol, c.Violation, isTinyPool == true ? "it is a Tiny pool with the wrong label" : "algod could not tell in time whether it is a Tiny pool");
+                }
+            }
+
+            var removed = new List<string>();
+            foreach (var (key, reason) in reasons)
+            {
+                var pool = candidates[key];
+                // only this record: a pool stored meanwhile under the same key is not touched
+                _poolsCache.TryRemove(new KeyValuePair<string, Pool>(key, pool));
+                removed.Add(key);
+                if (removed.Count <= MaxLoggedPurgedPools)
+                {
+                    _logger.LogWarning("Removed invalid pool record {poolKey} (application {poolAppId}, {protocol}): {reason}",
+                        PoolAddressValidator.ForLog(key), pool.PoolAppId, pool.Protocol, reason);
+                }
+            }
+            if (removed.Count == 0) return;
+            _logger.LogWarning("Removed {count} invalid pool records from the pool cache", removed.Count);
+
+            foreach (var batch in removed.Chunk(PurgeBatchSize))
+            {
+                try
+                {
+                    if (_redisDatabase != null && _appConfig.Redis.Enabled)
+                    {
+                        // a record is stored as {prefix}{key} and listed in the set {prefix}index: the key "index" is the set
+                        // itself, deleting it would drop the list of every pool (the next start would load a fraction)
+                        var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
+                        var recordKeys = batch.Select(k => $"{_appConfig.Redis.KeyPrefix}{k}").Where(k => k != indexKey).Select(k => (RedisKey)k).ToArray();
+                        if (recordKeys.Length > 0) await _redisDatabase.KeyDeleteAsync(recordKeys);
+                        await _redisDatabase.SetRemoveAsync(indexKey, batch.Select(k => (RedisValue)k).ToArray());
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to remove {count} invalid pool records from Redis", batch.Length);
+                }
+                try
+                {
+                    if (_elasticClient != null)
+                    {
+                        await _elasticClient.DeleteByQueryAsync<Pool>(d => d
+                            .Indices("pools")
+                            .Query(q => q.Ids(i => i.Values(new Ids(batch.Select(k => new Id(k)))))), cancellationToken);
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
+                {
+                    // no 'pools' index at all: the records came from Redis only
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to remove {count} invalid pool records from Elasticsearch", batch.Length);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="address"/> holds the local state of a Tiny pool in <paramref name="appId"/>: true / false
+        /// on an answer from algod (404 = not opted in = false), null when there is no algod or it failed - no evidence,
+        /// the caller keeps the record.
+        /// </summary>
+        private async Task<bool?> HoldsTinyPoolStateAsync(string address, ulong appId, CancellationToken cancellationToken)
+        {
+            var algod = _serviceProvider?.GetService<Algorand.Algod.IDefaultApi>();
+            if (algod == null) return null;
+            using var read = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            read.CancelAfter(PurgeAlgodReadTimeout);
+            try
+            {
+                var info = await algod.AccountApplicationInformationAsync(read.Token, address, appId, null);
+                var keys = info?.AppLocalState?.KeyValue;
+                if (keys == null) return false;
+                return keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64A) && keys.Any(kv => kv.Key == Processors.Pool.TinyPoolProcessor.Base64B);
+            }
+            catch (Algorand.ApiException ex) when (ex.StatusCode == 404)
+            {
+                return false;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // the caller's budget: not judged
+                return null;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Could not read the local state of {address} in application {appId}: {error}", address, appId, ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The document id and the fields the purge judges of every pool document in Elasticsearch, without loading the
+        /// pools - for a start that took its pools from Redis. Empty when Elasticsearch cannot be read (logged): the
+        /// documents are then checked at a later start.
+        /// </summary>
+        private async Task<List<(string Key, Pool Pool)>> ReadElasticsearchPoolKeysAsync(CancellationToken cancellationToken)
+        {
+            var result = new List<(string Key, Pool Pool)>();
+            if (_elasticClient == null) return result;
+            try
+            {
+                var response = await _elasticClient.SearchAsync<Pool>(s => s
+                    .Indices("pools")
+                    .Size(10000)
+                    .SourceIncludes(new Field[] { "poolAddress", "poolAppId", "protocol" }), cancellationToken);
+                if (!response.IsValidResponse) return result;
+                foreach (var hit in response.Hits)
+                {
+                    if (hit.Id == null) continue;
+                    var pool = hit.Source ?? new Pool();
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) pool.PoolAddress = hit.Id;
+                    result.Add((hit.Id, pool));
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))
+            {
+                // no index, no documents
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not read the pool documents of Elasticsearch to check them");
+            }
+            return result;
+        }
+
+        private static readonly TimeSpan PurgeAlgodTotalBudget = TimeSpan.FromSeconds(30);
+        private static readonly TimeSpan PurgeAlgodReadTimeout = TimeSpan.FromSeconds(5);
+        private const int PurgeAlgodParallelism = 8;
+        private const int PurgeBatchSize = 500;
+        private const int MaxLoggedPurgedPools = 50;
 
         private SemaphoreSlim GetPoolSemaphore(string poolAddress)
         {
@@ -206,8 +455,21 @@ namespace AVMTradeReporter.Repository
                 var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
                 int loadedCount = 0;
 
+                // A record is stored as the string {prefix}{address}; the set {prefix}index lists the addresses. A record
+                // with the key "index" (written through the old reload endpoint, issue #50) therefore replaced the set by
+                // a string: every command on the set fails from then on. Such a key is no pool list: the records are found
+                // by the key scan below, and the set is put in its place in one step after the load
+                // (RebuildRedisIndexAsync). The string is NOT deleted first - while it is there, the SADD of other pods
+                // fails instead of starting a new set with a few members, which the next start would take for the list.
+                var indexType = await _redisDatabase.KeyTypeAsync(indexKey);
+                if (indexType != RedisType.None && indexType != RedisType.Set)
+                {
+                    _logger.LogWarning("The Redis pool index {indexKey} is a {type}, not a set: loading by key scan, the index is rebuilt from the loaded pools", indexKey, indexType);
+                    _redisIndexNeedsRebuild = true;
+                }
+
                 // Prefer index set if present for efficiency
-                if (await _redisDatabase.KeyExistsAsync(indexKey))
+                if (!_redisIndexNeedsRebuild && await _redisDatabase.KeyExistsAsync(indexKey))
                 {
                     var members = await _redisDatabase.SetMembersAsync(indexKey);
                     foreach (var member in members)
@@ -223,6 +485,7 @@ namespace AVMTradeReporter.Repository
                                 {
                                     var poolId = GeneratePoolId(pool.PoolAddress);
                                     _poolsCache.TryAdd(poolId, pool);
+                                    _keysLoadedFromStores.Enqueue(poolId);
                                     loadedCount++;
                                 }
                             }
@@ -253,6 +516,7 @@ namespace AVMTradeReporter.Repository
                             {
                                 var poolId = GeneratePoolId(pool.PoolAddress);
                                 _poolsCache.TryAdd(poolId, pool);
+                                _keysLoadedFromStores.Enqueue(poolId);
                                 loadedCount++;
                             }
                         }
@@ -294,6 +558,7 @@ namespace AVMTradeReporter.Repository
                     {
                         var poolId = GeneratePoolId(pool.PoolAddress);
                         _poolsCache.TryAdd(poolId, pool);
+                        _keysLoadedFromStores.Enqueue(poolId);
                         loadedCount++;
                     }
 
@@ -335,21 +600,73 @@ namespace AVMTradeReporter.Repository
 
             try
             {
-                var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
+                // each pool on its own: one failed write must not keep the others out of the index
+                var written = new ConcurrentBag<string>();
+                var failed = 0;
                 var tasks = _poolsCache.Values.Select(async pool =>
                 {
-                    var poolId = GeneratePoolId(pool.PoolAddress);
-                    var redisKey = $"{_appConfig.Redis.KeyPrefix}{poolId}";
-                    var poolJson = JsonSerializer.Serialize(pool);
-                    await _redisDatabase.StringSetAsync(redisKey, poolJson);
-                    await _redisDatabase.SetAddAsync(indexKey, pool.PoolAddress);
+                    try
+                    {
+                        var poolId = GeneratePoolId(pool.PoolAddress);
+                        var redisKey = $"{_appConfig.Redis.KeyPrefix}{poolId}";
+                        var poolJson = JsonSerializer.Serialize(pool);
+                        await _redisDatabase.StringSetAsync(redisKey, poolJson);
+                        written.Add(poolId);
+                    }
+                    catch (Exception)
+                    {
+                        Interlocked.Increment(ref failed);
+                    }
                 });
 
                 await Task.WhenAll(tasks);
+                if (failed > 0) _logger.LogError("Failed to save {failed} of {count} pools to Redis", failed, _poolsCache.Count);
+                // only what was written is listed: an index entry without a record would just be skipped at load
+                await RebuildRedisIndexAsync(written);
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to save pools to Redis");
+            }
+        }
+
+        /// <summary>
+        /// Writes the cached pool addresses to the set {prefix}index in one step, built under a temporary key. A healthy
+        /// index (a set) is only ever added to (SUNIONSTORE): it may list pools this pod did not load - other pods
+        /// registered them, or this pod's load was partial - and dropping them would make the next start load a fraction.
+        /// Only an index that is no set (<see cref="_redisIndexNeedsRebuild"/>) is replaced, by RENAME; while it is no
+        /// set no other pod can have added to it. A reader never sees a partial index. True when the index was written.
+        /// </summary>
+        private async Task<bool> RebuildRedisIndexAsync(IEnumerable<string>? members = null)
+        {
+            var list = (members ?? _poolsCache.Keys).ToList();
+            if (_redisDatabase == null || !_appConfig.Redis.Enabled) return false;
+            var indexKey = $"{_appConfig.Redis.KeyPrefix}index";
+            var tempKey = $"{_appConfig.Redis.KeyPrefix}index-rebuild-{Guid.NewGuid():N}";
+            try
+            {
+                if (list.Count == 0) return false;
+                foreach (var batch in list.Chunk(PurgeBatchSize))
+                {
+                    await _redisDatabase.SetAddAsync(tempKey, batch.Select(k => (RedisValue)k).ToArray());
+                }
+                if (_redisIndexNeedsRebuild)
+                {
+                    await _redisDatabase.KeyRenameAsync(tempKey, indexKey);
+                    _redisIndexNeedsRebuild = false;
+                }
+                else
+                {
+                    await _redisDatabase.SetCombineAndStoreAsync(SetOperation.Union, indexKey, indexKey, tempKey);
+                    await _redisDatabase.KeyDeleteAsync(tempKey);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to rebuild the Redis pool index {indexKey}", indexKey);
+                try { await _redisDatabase.KeyDeleteAsync(tempKey); } catch (Exception) { /* best effort */ }
+                return false;
             }
         }
 
@@ -581,6 +898,20 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>
+        /// Whether a trade / liquidity event may be applied to the pool cached under its address
+        /// (<see cref="PoolAddressValidator.GetEventViolation"/>): an "event" of another application that only names this
+        /// pool's address must not touch the pool. False = skip the event.
+        /// </summary>
+        private bool AcceptEventForPool(Pool pool, DEXProtocol eventProtocol, string eventPoolAddress, ulong eventPoolAppId, string? txId)
+        {
+            var violation = PoolAddressValidator.GetEventViolation(pool, eventProtocol, eventPoolAddress, eventPoolAppId);
+            if (violation == null) return true;
+            // debug: anyone can produce these at will, one per transaction
+            _logger.LogDebug("Skipping pool update from event {txId} for pool {poolAddress}: {violation}", txId, eventPoolAddress, violation);
+            return false;
+        }
+
         public async Task UpdatePoolFromTrade(Trade trade, CancellationToken cancellationToken)
         {
             // Only update from confirmed tradeError refreshing pools
@@ -596,6 +927,10 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(trade.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
+                if (existingPool != null && !AcceptEventForPool(existingPool, trade.Protocol, trade.PoolAddress, trade.PoolAppId, trade.TxId))
+                {
+                    return;
+                }
 
                 // If pool doesn't exist, create a new one from trade data
                 if (existingPool == null)
@@ -670,6 +1005,11 @@ namespace AVMTradeReporter.Repository
                 _logger.LogDebug("Updated pool from trade: {poolAddress}_{poolAppId}_{protocol}",
                     trade.PoolAddress, trade.PoolAppId, trade.Protocol);
             }
+            catch (InvalidPoolAddressException ex)
+            {
+                // an event that names an address which is not its application's: anyone can produce these, no stack trace
+                _logger.LogWarning("No pool is created from trade {txId} for {poolAddress}_{poolAppId}: {violation}", trade.TxId, trade.PoolAddress, trade.PoolAppId, ex.Message);
+            }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to update pool from trade {txId}", trade.TxId);
@@ -691,6 +1031,10 @@ namespace AVMTradeReporter.Repository
             {
                 var poolId = GeneratePoolId(liquidity.PoolAddress);
                 var existingPool = _poolsCache.TryGetValue(poolId, out var pool) ? pool : null;
+                if (existingPool != null && !AcceptEventForPool(existingPool, liquidity.Protocol, liquidity.PoolAddress, liquidity.PoolAppId, liquidity.TxId))
+                {
+                    return;
+                }
 
                 // If pool doesn't exist, create a new one from liquidity data
                 if (existingPool == null)
@@ -771,6 +1115,10 @@ namespace AVMTradeReporter.Repository
 
                 _logger.LogDebug("Updated pool from liquidity: {poolAddress}_{poolAppId}_{protocol}",
                     liquidity.PoolAddress, liquidity.PoolAppId, liquidity.Protocol);
+            }
+            catch (InvalidPoolAddressException ex)
+            {
+                _logger.LogWarning("No pool is created from liquidity {txId} for {poolAddress}_{poolAppId}: {violation}", liquidity.TxId, liquidity.PoolAddress, liquidity.PoolAppId, ex.Message);
             }
             catch (Exception ex)
             {

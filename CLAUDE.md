@@ -521,6 +521,80 @@ probe/strategy shape rather than the historical bare
 its `CLAUDE.md` for the cross-repo workflow (backend change → stage deploy →
 regenerate typed client → frontend change).
 
+## A pool is only ever stored under its own escrow address (`PoolAddressValidator`)
+
+Pools are keyed by `PoolAddress` everywhere (cache, Redis, Elasticsearch id, aggregated
+pairs). A pool stored under any other key is a second copy of that pool and counts its
+reserves again in the pair. Until 2026-12-17 `GET /api/pool/reload` handed its `poolAddress`
+query parameter to `IPoolProcessor.LoadPoolAsync`, which stored the application's state under
+whatever string it got; mainnet had six such records (`FAKEPOOLWRITE1`, `a/b`, `../../x`, ...,
+issue #50). `[Authorize]` does not help: any self-signed ARC-14 session passes it, so every
+query parameter of every endpoint is anonymous input.
+
+The rules, each deliberately simple - three review rounds of cleverer variants (replacing a
+wrong record from an event, reloading pools the cache does not hold, removing load locks)
+each opened a new hole and were taken out again:
+
+- **Every `LoadPoolAsync` starts with `PoolAddressValidator.EnsureValid`** - before any algod
+  read or repository lookup. Biatec and Pact pools are applications: the address must be
+  `Address.ForApplication(appId)`. A Tiny pool is a logic signature account, so only the
+  format (valid address, canonical spelling) can be checked. A new pool processor needs the
+  same first line.
+- **The reload endpoint only refreshes a pool the cache already holds, with the application id
+  it is stored with** (404 otherwise), through a protocol the pool can be
+  (`PoolController.MayReloadAs`: its own, or the Tiny / Pact corrections the periodic refresh
+  makes; a pool labelled `Scam` is never reloaded). An API call never creates a pool - the
+  indexer does, from chain events; otherwise anyone could add a look-alike contract to a pair
+  without even a transaction. (A real pool missing from a pod's cache is issue #53, not a
+  reason to open this.)
+- **An event is an event of a pool only if it is of that pool's application.** The swap /
+  liquidity processors are selected by the first application argument and several take the
+  pool address from the receiver of the deposit, so `[pay -> real pool][call of my own app
+  with a swap selector]` yields a "trade" of a foreign application at a real pool's address.
+  `TransactionProcessor.IsEventOfItsPool` drops such an event before it is registered -
+  for the indexer and for the gossip previews alike, so it is never priced, indexed,
+  broadcast or charted: a Biatec / Pact event whose address is not the called application's
+  (for Tiny only the format can be checked), and any event at the address of a known,
+  consistent pool of another application (a cache lookup, no round trip - this is what
+  settles a forged Tiny event at a real pool). Behind it, `PoolRepository.AcceptEventForPool`
+  never applies an event to a pool of another application.
+  Checked against 9 000 mainnet trades and 3 000 liquidity events: the event's application
+  id always equals the pool's.
+- **A start removes loaded records that cannot be a pool**
+  (`PoolRepository.PurgeInvalidPoolsAsync`: cache, Redis, Elasticsearch), before volumes and
+  aggregated pairs are derived: a key that is not an address at all, and a record of an
+  application protocol under a valid address that is not the application's. The latter holds
+  the state of that application under a foreign address - a copy of its pool; no event is
+  applied to it and no processor refreshes it, so it would keep stale reserves in a pair for
+  good. If the address is a real Tiny pool, its next event registers it properly. One
+  exception: algod shows Tiny pool state of the address in that application - a real Tiny
+  pool with the wrong label (the label of a stored pool is not evidence), kept and corrected
+  by its events and the refresh. Without an answer from algod the record is kept: removed
+  only on evidence. No event rewrites or evicts a record.
+  The start waits for the purge, so it is bounded: the algod reads run 8 at a time, 5 s each,
+  30 s in all (a record not judged in time is kept and checked at the next start), and the
+  stores are cleaned in batches of 500. When Redis supplied the pools, the Elasticsearch
+  documents are checked too (ids and three fields only) - otherwise junk only Elasticsearch
+  holds would survive every start and stay searchable.
+- **Never build a store command from a stored key without thinking what else it can name.**
+  The purge deletes from Elasticsearch with a delete-by-query on `ids`: the client leaves
+  the document id `..` unescaped, and `DELETE /pools/_doc/..` is `DELETE /pools/` - the whole
+  index. In Redis a record is `{prefix}{key}` and the list of keys is the set
+  `{prefix}index`: the key `index` is that set, and the purge never deletes it. (A record
+  stored under `index` had replaced the set by a string. Such an index is not deleted - while
+  it is a string, other pods' `SADD` fails instead of starting a set with a few members that
+  the next start would take for the list. The pools are loaded by key scan and the set is
+  built under a temporary key and `RENAME`d over the index: `RebuildRedisIndexAsync`. A
+  healthy index is only ever added to, `SUNIONSTORE` - it may list pools this pod did not
+  load, and replacing it would make the next start load a fraction.)
+- **`PoolRepository` is one instance** (`Program.cs`: `IPoolRepository` resolves the concrete
+  singleton). Two registrations meant two instances, and the second ran the whole
+  initialisation - reload, purge, algod checks - on the first trade it stored.
+- Not covered: a look-alike contract. A Tiny pool's application is not checked against the
+  Tinyman validators (issue #52); only the scam rating stands against those.
+
+Tests: `AVMTradeReporterTests/Security/PoolAddressValidationTests.cs` (in the `ci.yml` filter).
+
 ## Pool scam rating (`Pool.ScamRating`, 0..100)
 
 Every pool write funnels through `PoolRepository.StorePoolAsync`, which calls

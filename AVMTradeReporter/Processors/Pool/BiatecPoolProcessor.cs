@@ -41,6 +41,8 @@ namespace AVMTradeReporter.Processors.Pool
 
         public async Task<AVMTradeReporter.Models.Data.Pool> LoadPoolAsync(string address, ulong appId)
         {
+            // before any read: a Biatec pool lives at its application address, nothing is loaded or stored under another key
+            PoolAddressValidator.EnsureValid(DEXProtocol.Biatec, address, appId);
             using var cancelationTokenSource = new CancellationTokenSource();
             var pool = await _poolRepository.GetPoolAsync(address, cancelationTokenSource.Token);
 

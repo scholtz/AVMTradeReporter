@@ -193,7 +193,7 @@ namespace AVMTradeReporter.Services
                     }
                 }
 
-                if (pool.Protocol == DEXProtocol.Pact)
+                if (pool.Protocol == DEXProtocol.Pact || (pool.Protocol == DEXProtocol.Biatec && ex is InvalidPoolAddressException))
                 {
                     // try with pact
                     try

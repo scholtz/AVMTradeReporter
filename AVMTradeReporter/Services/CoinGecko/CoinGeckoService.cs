@@ -687,12 +687,31 @@ namespace AVMTradeReporter.Services.CoinGecko
             try
             {
                 var processor = _poolRepository.GetPoolProcessor(protocol);
+                // A Biatec / Pact pool lives at its application address: derive it rather than trust the stored event (an
+                // event stored before forged events were dropped may name another address - it must not decide for the
+                // application). A Tiny pool's address can only come from the event.
+                if (AVMTradeReporter.Processors.Pool.PoolAddressValidator.IsApplicationEscrowProtocol(protocol))
+                {
+                    address = Algorand.Address.ForApplication(appId).EncodeAsString();
+                }
                 var pool = processor == null || string.IsNullOrEmpty(address) ? null : await processor.LoadPoolAsync(address, appId);
                 if (pool != null && await _poolRepository.StorePoolAsync(pool, true, cancellationToken))
                 {
                     _logger.LogWarning("CoinGecko: pool {appId} had stored events but was missing from the pool cache - registered it from chain", appId);
                     return true;
                 }
+            }
+            catch (AVMTradeReporter.Processors.Pool.InvalidPoolAddressException ex)
+            {
+                // not transient, and about this event's address only (Biatec / Pact addresses are derived above, so this is
+                // a Tiny event with a malformed address): this event is skipped at once, the application is not given up.
+                // The processor refused before any read, so this was no load attempt: the bookkeeping is rolled back, or
+                // the next event of the same application would find "tried recently" and answer 503 for the range.
+                _eventsCache.Remove(triedKey);
+                if (attempts == 0) _eventsCache.Remove(attemptsKey);
+                else _eventsCache.Set(attemptsKey, attempts, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(6) });
+                _logger.LogWarning("CoinGecko: an event of application {appId} is skipped - {violation}", appId, ex.Message);
+                return false;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
