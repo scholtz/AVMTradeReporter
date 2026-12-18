@@ -168,7 +168,8 @@ namespace AVMTradeReporter.Repository
         /// chose. Removed without a read - unless it sits at the escrow of its application: the deposit receiver of such a
         /// forged swap (mainnet: the lending-pool router 1385499515), but also where a real Pact / Biatec pool lives that an
         /// old event labelled Tiny. Those are set aside and decided by the Biatec / Pact processor once the cache is up
-        /// (<see cref="VerifyApplicationPoolsLabelledTinyAsync"/>).</item>
+        /// (<see cref="VerifyApplicationPoolsLabelledTinyAsync"/>). On a network without a validator list (Voi, or a
+        /// GenesisId nobody configured) no Tiny record is deleted: they are only left out of the cache.</item>
         /// </list>
         /// Such records were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
@@ -200,11 +201,18 @@ namespace AVMTradeReporter.Repository
             var reasons = new Dictionary<string, string>(StringComparer.Ordinal);
             var suspicious = new List<(string Key, Pool Pool, string Violation)>();
             var applicationPoolsLabelledTiny = new List<(string Key, Pool Pool)>();
+            var tinyWithoutValidatorList = new List<(string Key, Pool Pool)>();
             foreach (var (key, pool) in candidates)
             {
                 if (!PoolAddressValidator.IsValidAddress(key) || key != pool.PoolAddress)
                 {
                     reasons[key] = "its key is not a pool address";
+                }
+                else if (pool.Protocol == DEXProtocol.Tiny && TinymanValidators.AppIds.Count == 0)
+                {
+                    // no validator list for this network (Voi, or a GenesisId nobody configured): that proves nothing about
+                    // the stored records - not served, but never deleted on it
+                    tinyWithoutValidatorList.Add((key, pool));
                 }
                 else if (pool.Protocol == DEXProtocol.Tiny && !TinymanValidators.IsValidator(pool.PoolAppId)
                     && Algorand.Address.ForApplication(pool.PoolAppId).EncodeAsString() == key)
@@ -266,6 +274,11 @@ namespace AVMTradeReporter.Repository
             }
 
             foreach (var item in applicationPoolsLabelledTiny) _applicationPoolsLabelledTiny.Enqueue(item);
+            foreach (var (key, pool) in tinyWithoutValidatorList) _poolsCache.TryRemove(new KeyValuePair<string, Pool>(key, pool));
+            if (tinyWithoutValidatorList.Count > 0)
+            {
+                _logger.LogWarning("{count} stored Tiny pools are left out of the cache: this network has no Tinyman validator list (AppConfiguration.TinymanValidatorAppIds / GenesisId); they stay in the stores", tinyWithoutValidatorList.Count);
+            }
             await RemovePoolRecordsAsync(reasons.Select(r => (r.Key, candidates[r.Key], r.Value)).ToList(), cancellationToken);
         }
 
@@ -339,7 +352,8 @@ namespace AVMTradeReporter.Repository
         /// (e.g. the mainnet lending-pool router 1385499515, whose own call was stored as a "Tiny pool" at its escrow), the
         /// record is removed. Anything else (algod down, timeout, a failed secondary read, no processor) proves nothing: the
         /// record stays in the stores for the next start, but is left out of this pod's cache - a Tiny "pool" of a
-        /// non-validator receives no events, its reserves must not sit in a pair meanwhile.
+        /// non-validator receives no events, its reserves must not sit in a pair meanwhile. (The search's Elasticsearch
+        /// fallback can still find its document until a start decides it: accepted - it feeds no price, pair or TVL.)
         ///
         /// Runs after the cache is marked initialized - the processors read the cached record through the repository and
         /// would otherwise wait for the very initialization that runs this - but inside it, before volumes and aggregated

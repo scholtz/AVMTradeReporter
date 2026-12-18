@@ -1299,6 +1299,32 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
+        public async Task AStart_WithoutAValidatorList_DeletesNoTinyRecord_ButServesNone()
+        {
+            // Voi, or a GenesisId nobody configured: an empty list proves nothing about what is stored
+            try
+            {
+                TinymanValidators.Configure("voimain-v1.0", null);
+                var tiny = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+                var atEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
+                using var elastic = new FakeElastic(new[] { tiny, atEscrow });
+                var algod = new LocalStateAlgod();
+                algod.PartialApplicationPools.Add(OtherAppId);
+                var repository = CreateRepository(elastic.CreateClient(), algod);
+
+                await repository.InitializeAsync(CancellationToken.None);
+
+                Assert.That(elastic.DeletedIds, Is.Empty);
+                Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Null);
+                Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Null);
+            }
+            finally
+            {
+                TinymanValidators.Configure("mainnet-v1.0", null);
+            }
+        }
+
+        [Test]
         public async Task AStart_RemovesARecordOfAnotherLabel_WhoseTinyStateIsInAnApplicationThatIsNotAValidator()
         {
             // a Pact labelled record at a foreign address, and Tiny state at that address in the (non-validator)
