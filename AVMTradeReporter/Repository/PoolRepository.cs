@@ -548,17 +548,23 @@ namespace AVMTradeReporter.Repository
                 // every document, not the first 10 000 of one search (issue #53: mainnet had 12 232 pools); an error -
                 // a missing index included - is thrown and handled below
                 var hits = await ElasticIndexReader.ReadAllAsync<Pool>(_elasticClient, "pools", null, cancellationToken,
-                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch could not open a point in time on 'pools': loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
-                _backendAnswered = true;
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: loading at most {window} pools with one search", ElasticIndexReader.SingleSearchWindow));
                 int loadedCount = 0;
-                foreach (var pool in hits.Select(h => h.Source))
+                foreach (var hit in hits)
                 {
+                    // a document whose source lacks the address (as ReadElasticsearchPoolKeysAsync handles it): its id is
+                    // the key it is stored under, and the purge judges it like every other record - it must not stop the load
+                    var pool = hit.Source;
                     if (pool == null) continue;
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) pool.PoolAddress = hit.Id ?? string.Empty;
+                    if (string.IsNullOrEmpty(pool.PoolAddress)) continue;
                     var poolId = GeneratePoolId(pool.PoolAddress);
                     _poolsCache.TryAdd(poolId, pool);
                     _keysLoadedFromStores.Enqueue(poolId);
                     loadedCount++;
                 }
+                // only a load that got through every document counts as answered (a failed one is retried)
+                _backendAnswered = true;
                 return loadedCount;
             }
             catch (Exception ex) when (ElasticErrors.IsIndexNotFound(ex, "pools"))

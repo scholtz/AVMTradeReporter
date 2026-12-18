@@ -440,11 +440,10 @@ namespace AVMTradeReporter.Repository
             if (_elasticClient == null) return Array.Empty<AssetSnapshot>();
             try
             {
-                // every document, not the first 10 000 of one search (issue #53); best effort like the rest of the hydration:
-                // what could not be read is re-fetched on demand
+                // every document, not the first 10 000 of one search (issue #53). A failed page fails the whole read (empty,
+                // below) - a partial set would be written to Redis and every later start would trust it
                 var hits = await ElasticIndexReader.ReadAllAsync<AssetSnapshot>(_elasticClient, AssetsIndexName, null, cancellationToken,
-                    onFallback: ex => _logger.LogWarning(ex, "Not every asset snapshot could be read from '{index}' (a point in time unsupported, or a page failed): the missing assets are re-fetched on demand", AssetsIndexName),
-                    bestEffort: true);
+                    onFallback: ex => _logger.LogWarning(ex, "Elasticsearch has no point-in-time API: hydrating at most {window} asset snapshots from '{index}'; the rest are re-fetched on demand", ElasticIndexReader.SingleSearchWindow, AssetsIndexName));
                 return hits.Select(h => h.Source).OfType<AssetSnapshot>().ToList();
             }
             catch (Exception ex)

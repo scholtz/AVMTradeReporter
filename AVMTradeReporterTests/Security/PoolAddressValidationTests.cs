@@ -409,7 +409,16 @@ namespace AVMTradeReporterTests.Security
                         Requests.Enqueue(ctx.Request.HttpMethod + " " + ctx.Request.RawUrl);
                         var status = 200;
                         string body;
-                        if (ctx.Request.HttpMethod == "DELETE")
+                        if (ctx.Request.HttpMethod == "DELETE" && path == "/_pit")
+                        {
+                            // closing the point in time of ElasticIndexReader: no document is deleted
+                            body = "{\"succeeded\":true,\"num_freed\":1}";
+                        }
+                        else if (ctx.Request.HttpMethod == "POST" && path == "/pools/_pit")
+                        {
+                            body = "{\"id\":\"pit-pools\"}";
+                        }
+                        else if (ctx.Request.HttpMethod == "DELETE")
                         {
                             // RawUrl: what the client really sent, before any normalisation
                             DeleteRequests.Enqueue(ctx.Request.RawUrl!);
@@ -438,8 +447,9 @@ namespace AVMTradeReporterTests.Security
                             status = IndexIsMissingForDeletes ? 404 : 200;
                             body = IndexIsMissingForDeletes ? IndexNotFoundBody : "{\"took\":1,\"timed_out\":false,\"total\":1,\"deleted\":1,\"batches\":1,\"version_conflicts\":0,\"noops\":0,\"retries\":{\"bulk\":0,\"search\":0},\"throttled_millis\":0,\"requests_per_second\":-1.0,\"throttled_until_millis\":0,\"failures\":[]}";
                         }
-                        else if (path == "/pools/_search")
+                        else if (path == "/pools/_search" || path == "/_search")
                         {
+                            // one page of the point in time (fewer documents than a page: the read ends) or a plain search
                             body = _poolsBody;
                         }
                         else if (path.EndsWith("/_search", StringComparison.Ordinal))

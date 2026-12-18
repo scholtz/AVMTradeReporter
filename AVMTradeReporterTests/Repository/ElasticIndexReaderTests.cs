@@ -279,13 +279,12 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(pages, Has.All.Contains("_source_includes=name"));
         }
 
-        [TestCase(400)]
-        [TestCase(405)]
-        [TestCase(501)]
-        public async Task ReadAll_OnAClusterWithoutPointsInTime_FallsBackToTheSingleSearch(int status)
+        [TestCase(400, "{\"error\":\"no handler found for uri [/docs/_pit?keep_alive=2m] and method [POST]\",\"status\":400}")]
+        [TestCase(405, "{\"error\":\"Incorrect HTTP method for uri [/docs/_pit] and method [POST], allowed: [GET]\",\"status\":405}")]
+        [TestCase(501, "{\"error\":{\"type\":\"exception\",\"reason\":\"not implemented\"},\"status\":501}")]
+        public async Task ReadAll_OnAClusterWithoutPointsInTime_FallsBackToTheSingleSearch(int status, string body)
         {
             // never less than what every caller loaded before: one plain search
-            var body = $"{{\"error\":{{\"type\":\"illegal_argument_exception\",\"reason\":\"unsupported\"}},\"status\":{status}}}";
             using var elastic = new PagingElastic("docs", Docs(MainnetSizedCount)) { PitAnswer = (status, body) };
             Exception? reported = null;
 
@@ -299,6 +298,8 @@ namespace AVMTradeReporterTests.Repository
         [TestCase(500, "{\"error\":{\"type\":\"exception\",\"reason\":\"boom\"},\"status\":500}")]
         [TestCase(503, "{\"error\":{\"type\":\"exception\",\"reason\":\"busy\"},\"status\":503}")]
         [TestCase(429, "{\"error\":{\"type\":\"es_rejected_execution_exception\",\"reason\":\"queue full\"},\"status\":429}")]
+        // a cluster WITH points in time that rejects this one (keep_alive above search.max_keep_alive): a real error
+        [TestCase(400, "{\"error\":{\"type\":\"illegal_argument_exception\",\"reason\":\"Keep alive for request (2m) is too large. It must be less than (1m)\"},\"status\":400}")]
         [TestCase(200, "{}")]
         public async Task ReadAll_ATransientFailureOpeningThePointInTime_IsThrown_NotA10000Fallback(int status, string body)
         {
@@ -334,16 +335,28 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(elastic.PitIdsClosed, Has.Count.EqualTo(1));
         }
 
+        private static AssetRepository Assets(PagingElastic elastic) =>
+            new(null!, new LoggerFactory().CreateLogger<AssetRepository>(), elasticClient: elastic.CreateClient());
+
         [Test]
-        public async Task ReadAll_BestEffort_ReturnsWhatWasRead_AndReportsTheFailedPage()
+        public async Task TheAssetHydration_ReadsEverySnapshot()
         {
-            using var elastic = new PagingElastic("docs", Docs(25)) { FailingPage = 2 };
-            Exception? reported = null;
+            using var elastic = new PagingElastic("assets", Docs(MainnetSizedCount));
 
-            var hits = await ElasticIndexReader.ReadAllAsync<Doc>(elastic.CreateClient(), "docs", null, CancellationToken.None, pageSize: 10, onFallback: ex => reported = ex, bestEffort: true);
+            var snapshots = await Assets(elastic).LoadSnapshotsFromElasticsearchAsync(CancellationToken.None);
 
-            Assert.That(hits, Has.Count.EqualTo(10), "the first page");
-            Assert.That(reported, Is.Not.Null);
+            Assert.That(snapshots, Has.Count.EqualTo(MainnetSizedCount));
+        }
+
+        [Test]
+        public async Task AnAssetHydrationWhoseSecondPageFails_HydratesNothing_NotAPartialSet()
+        {
+            // a partial set would be written to Redis, and every later start would trust Redis over Elasticsearch
+            using var elastic = new PagingElastic("assets", Docs(MainnetSizedCount)) { FailingPage = 2 };
+
+            var snapshots = await Assets(elastic).LoadSnapshotsFromElasticsearchAsync(CancellationToken.None);
+
+            Assert.That(snapshots, Is.Empty);
         }
 
         [Test]
@@ -397,6 +410,23 @@ namespace AVMTradeReporterTests.Repository
             await repository.InitializeAsync(CancellationToken.None);
 
             Assert.That(repository.PoolLoadSucceeded, Is.False);
+        }
+
+        [Test]
+        public async Task AStart_ADocumentWithoutPoolAddress_DoesNotStopTheLoad()
+        {
+            // the document is keyed by its id (as the purge scan does) and judged by the purge; the load goes on past it
+            var pools = MainnetSizedPools();
+            pools[11_000].Remove("poolAddress");
+            using var elastic = new PagingElastic("pools", pools);
+            var repository = Repository(elastic);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.PoolLoadSucceeded, Is.True);
+            var loaded = repository.GetAllPoolAddresses().ToHashSet();
+            Assert.That(PoolAddresses().Count(loaded.Contains), Is.EqualTo(MainnetSizedCount - 1));
+            Assert.That(loaded, Does.Not.Contain("doc-11000"), "not an address: the purge removes it");
         }
 
         [Test]

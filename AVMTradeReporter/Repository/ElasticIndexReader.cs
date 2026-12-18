@@ -23,12 +23,11 @@ namespace AVMTradeReporter.Repository
         /// missing index included, so callers keep their own handling of it - and a cache whose load failed is loaded again
         /// later instead of passing a partial set off as complete:
         /// <list type="bullet">
-        /// <item>only a cluster that cannot open a point in time at all (HTTP 400 / 405 / 501) falls back to one plain search -
-        /// never less than the single search every caller made before - and says so through <paramref name="onFallback"/>;
-        /// a 5xx, 429, timeout or network error opening it is thrown;</item>
+        /// <item>only a cluster without the point-in-time API (<see cref="PointInTimeIsUnsupported"/>) falls back to one plain
+        /// search - exactly what every caller did before - and says so through <paramref name="onFallback"/>; every other
+        /// failure opening it (a 5xx, 429, timeout, network error, any other 400) is thrown;</item>
         /// <item>a page with failed shards is a failure, never a short page that ends the read;</item>
-        /// <item>a page that fails is thrown, or with <paramref name="bestEffort"/> the documents read so far are returned
-        /// and the failure is reported through <paramref name="onFallback"/> (for a cache that refetches what is missing).</item>
+        /// <item>a page that fails is thrown: what was read so far is never returned as the whole index.</item>
         /// </list>
         /// </summary>
         /// <param name="configure">Extra request settings (source filtering, a query); must not set size, sort or indices.</param>
@@ -38,8 +37,7 @@ namespace AVMTradeReporter.Repository
             Action<SearchRequestDescriptor<T>>? configure,
             CancellationToken cancellationToken,
             int pageSize = DefaultPageSize,
-            Action<Exception>? onFallback = null,
-            bool bestEffort = false)
+            Action<Exception>? onFallback = null)
         {
             if (pageSize <= 0 || pageSize > SingleSearchWindow) throw new ArgumentOutOfRangeException(nameof(pageSize));
 
@@ -91,11 +89,6 @@ namespace AVMTradeReporter.Repository
                     if (after == null || after.Count == 0) throw new InvalidOperationException($"Elasticsearch returned no sort values for '{index}': cannot continue paging");
                 }
             }
-            catch (Exception ex) when (bestEffort && !(ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
-            {
-                onFallback?.Invoke(ex);
-                return all;
-            }
             finally
             {
                 try
@@ -111,15 +104,20 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// The cluster cannot open a point in time at all (a version / distribution without the API): 400, 405 or 501. A
-        /// missing index (404) and every transient failure are not - they are thrown.
+        /// The cluster has no point-in-time API (a version / distribution without the endpoint): 405 or 501, or a 400 that
+        /// says the endpoint is unknown ("no handler found for uri"). Any other 400 - a keep_alive above
+        /// search.max_keep_alive, a closed index - is a real error and must not quietly turn into a 10 000 document load; a
+        /// missing index (404) and every transient failure are thrown as well.
         /// </summary>
         internal static bool PointInTimeIsUnsupported(Exception ex)
         {
             for (var e = ex; e != null; e = e.InnerException)
             {
                 if (e is TransportException { ApiCallDetails.HttpStatusCode: int status })
-                    return status is 400 or 405 or 501;
+                {
+                    if (status is 405 or 501) return true;
+                    return status == 400 && ex.ToString().Contains("no handler found for uri", StringComparison.OrdinalIgnoreCase);
+                }
             }
             return false;
         }
