@@ -573,6 +573,7 @@ namespace AVMTradeReporterTests.Security
             var cache = (ConcurrentDictionary<string, PoolModel>)typeof(PoolRepository).GetField("_poolsCache", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
             foreach (var pool in StoredPools()) cache.TryRemove(pool.PoolAddress, out _);
             cache.TryRemove(TinyPoolAddress, out _);
+            foreach (var (address, _) in KnownNonPools.Records) cache.TryRemove(address, out _);
             for (ulong i = 0; i < 20; i++) cache.TryRemove(Address.ForApplication(5_000_000 + i).EncodeAsString(), out _);
             foreach (var key in cache.Keys.Where(k => k.StartsWith("junk-", StringComparison.Ordinal) || k == "index").ToList()) cache.TryRemove(key, out _);
         }
@@ -1167,8 +1168,8 @@ namespace AVMTradeReporterTests.Security
         [Test]
         public async Task AStart_KeepsStoredTinyRecordsOfApplicationsThatAreNotTinymanValidators_AsBefore()
         {
-            // issue #52 stops new ones at ingest; the stored ones are left exactly as they were until issue #61 cleans them
-            // up on chain evidence - the purge must not judge them by the validator list
+            // issue #52 stops new ones at ingest; of the stored ones a start removes the known non-pools only (issue #61) -
+            // the purge must not judge any other record by the validator list
             var forged = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
             var atEscrow = new PoolModel { PoolAddress = OtherPoolAddress, PoolAppId = OtherAppId, Protocol = DEXProtocol.Tiny };
             using var elastic = new FakeElastic(new[] { forged, atEscrow });
@@ -1181,6 +1182,52 @@ namespace AVMTradeReporterTests.Security
             Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
             Assert.That(repository.GetCachedPool(OtherPoolAddress), Is.Not.Null);
             Assert.That(algod.Paths, Is.Empty, "not even read");
+        }
+
+        [Test]
+        public void TheKnownNonPools_AreValidAddressesOfApplicationsThatAreNoValidators()
+        {
+            var validators = TinymanValidators.DefaultsFor("mainnet-v1.0").Concat(TinymanValidators.DefaultsFor("testnet-v1.0")).ToHashSet();
+            Assert.That(KnownNonPools.Records, Has.Count.EqualTo(5));
+            foreach (var (address, appId) in KnownNonPools.Records)
+            {
+                Assert.That(PoolAddressValidator.IsValidAddress(address), Is.True, address);
+                Assert.That(validators, Has.No.Member(appId));
+                Assert.That(KnownNonPools.Contains(address, appId), Is.True);
+            }
+            Assert.That(KnownNonPools.Contains(null, 1385499515), Is.False);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AStart_RemovesTheKnownNonPools_WithoutAskingAlgod(bool algodFails)
+        {
+            var known = KnownNonPools.Records.Select(r => new PoolModel { PoolAddress = r.Address, PoolAppId = r.AppId, Protocol = DEXProtocol.Tiny }).ToList();
+            var real = new PoolModel { PoolAddress = TinyPoolAddress, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny };
+            using var elastic = new FakeElastic(known.Append(real));
+            var algod = new LocalStateAlgod { Fail = algodFails };
+            var repository = CreateRepository(elastic.CreateClient(), algod);
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            foreach (var pool in known) Assert.That(repository.GetCachedPool(pool.PoolAddress), Is.Null, pool.PoolAddress);
+            Assert.That(repository.GetCachedPool(TinyPoolAddress), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.EquivalentTo(known.Select(p => p.PoolAddress)));
+            Assert.That(elastic.DeleteRequests, Is.Empty);
+            Assert.That(algod.Paths, Is.Empty);
+        }
+
+        [Test]
+        public async Task AStart_KeepsAPoolOfAnotherApplicationAtTheAddressOfAKnownNonPool()
+        {
+            var address = KnownNonPools.Records.First().Address;
+            using var elastic = new FakeElastic(new[] { new PoolModel { PoolAddress = address, PoolAppId = TinyValidatorAppId, Protocol = DEXProtocol.Tiny } });
+            var repository = CreateRepository(elastic.CreateClient(), new LocalStateAlgod());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(address), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
         }
     }
 }

@@ -1,0 +1,34 @@
+namespace AVMTradeReporter.Processors.Pool
+{
+    /// <summary>
+    /// The stored "Tiny" records that are no pools (issue #61): registered before issue #52 limited Tiny pools to the
+    /// Tinyman validators, never updated since, and still counted in their pairs. A start removes exactly these.
+    ///
+    /// A list and not a rule on purpose. Ingest refuses new ones, so the set is closed: these five are every Tiny record of
+    /// an application that is not a validator on mainnet, testnet and Voi (listed through the API on 2026-12-20). Each was checked on
+    /// chain by hand; a rule that judges unknown records at start has to tell a forgery from a real pool with a wrong label
+    /// while algod may be slow or down, and kept finding ways to delete a real pool (PR #60).
+    ///
+    /// Address AND application id must match: a real pool registered later at one of the addresses is another application.
+    /// Each application exists on one network only, so the list needs no network check.
+    /// </summary>
+    public static class KnownNonPools
+    {
+        private static readonly IReadOnlySet<(string Address, ulong AppId)> _records = new HashSet<(string Address, ulong AppId)>
+        {
+            // mainnet: the escrow of Tinyman's lending-pool liquidity router. Its global state is the ids of the Tinyman and
+            // Folks applications it calls; it holds no reserves, the pools it routes to are stored under their own address
+            ("OGB5PTIDWUQD7SJ5YKRQDJNIMHXO6H6XP3OZ52G4JZJ6ZNLLEDEL2NUL74", 1385499515),
+            // testnet: accounts of a copy of the Tinyman v2 validator deployed by another creator; none of them is opted
+            // into a Tinyman validator of any version
+            ("3C6F5YCMS2RBYNKJM6FH75UDOBZM2BJRN2GAGYVZD6OPVALH4CLF5KXEHY", 771952088),
+            ("EDLYJXX4KT6YCGAWHDIB4KYGZJ2RRFOZXYPSWGQSBFC2BVXJI2JN4VXGEQ", 771952088),
+            ("OUXXTZMBJHLJD5CUCZ52GZKDCYF6U52MGG4T27NNTG5TNUAA6QBCPQWIK4", 771952088),
+            ("UB7Q7V6L54TUY4BQ65RRXGOCOOIK2BHYOJ2N37AAPOF6QK4MVZPSYABRPQ", 771952088),
+        };
+
+        public static IReadOnlyCollection<(string Address, ulong AppId)> Records => _records;
+
+        public static bool Contains(string? address, ulong appId) => address != null && _records.Contains((address, appId));
+    }
+}

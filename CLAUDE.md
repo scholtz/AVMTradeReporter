@@ -625,14 +625,15 @@ each opened a new hole and were taken out again:
   `PoolAddressValidator.GetViolation` refuses other applications, so the events, the
   processor, the reload endpoint and the CoinGecko unknown-pool loader (which skips such a
   Tiny event before its per-application attempts bookkeeping) all follow it.
-- **Stored Tiny records are not judged by the validator list at start** (`PurgeInvalidPoolsAsync`
-  skips Tiny records with a valid key). #52 stops new ones at ingest only; the records stored
-  before (mainnet: OGB5PTID..., the escrow of the lending-pool router 1385499515 - the only
-  one as of 2026-12-18; testnet: 4 of 771952088, a copy of the validator program by another
-  creator) are tracked in issue #61, whose body lists the requirements an evidence-based
-  cleanup must meet (11 review rounds of a general purge kept finding deletion bugs - don't
-  re-add one casually). A new network with Tinyman needs its validator ids configured first,
-  or every Tiny pool of it is refused at ingest.
+- **Stored Tiny records are not judged by the validator list at start; five known ones are
+  removed** (issue #61, `KnownNonPools`, applied in `PurgeInvalidPoolsAsync`). #52 stops new
+  ones at ingest, so the stored ones were a closed set: on 2026-12-20 mainnet had 1
+  (OGB5PTID..., the escrow of the lending-pool router 1385499515, whose frozen reserves were
+  nearly the whole liquidity of its pair), testnet 4 (of 771952088, a copy of the validator
+  program by another creator), Voi 0. The list matches address AND application id, checked on
+  chain by hand. Don't replace it by a rule that judges unknown records at start: 11 review
+  rounds of one (PR #60) kept finding ways to delete a real pool. A new network with Tinyman
+  needs its validator ids configured first, or every Tiny pool of it is refused at ingest.
 - Not covered: a look-alike Pact or Biatec contract. Its escrow is its own application
   address, so the address check passes; only the scam rating stands against those (issue #59).
 
