@@ -157,10 +157,10 @@ namespace AVMTradeReporter.Repository
         /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
         /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
         /// Without an answer from algod the record is kept.</item>
+        /// <item>one of the five stored Tiny records known to be no pool (<see cref="KnownNonPools"/>, issue #61).</item>
         /// </list>
-        /// Tiny records with a valid key are not judged (issue #61: the stored Tiny records of applications that are not
-        /// Tinyman validators, issue #52, need their own, evidence-based cleanup).
-        /// Such records were written through the reload endpoint when it took the address from the query string
+        /// Other Tiny records with a valid key are not judged, whatever their application.
+        /// The records of the first two kinds were written through the reload endpoint when it took the address from the query string
         /// (issue #50): each is a copy of a real pool under a made up key and counts that pool's reserves a second time in
         /// its pair. Only what the loaders just read from the stores is checked (what the processors add later is validated
         /// by them). Runs on every start, so a record a pod of the previous version wrote back during a rollout is gone
@@ -195,11 +195,15 @@ namespace AVMTradeReporter.Repository
                 {
                     reasons[key] = "its key is not a pool address";
                 }
+                else if (pool.Protocol == DEXProtocol.Tiny && KnownNonPools.Contains(key, pool.PoolAppId))
+                {
+                    reasons[key] = "it is known to be no pool (issue #61)";
+                }
                 else if (pool.Protocol != DEXProtocol.Tiny && PoolAddressValidator.GetViolation(pool) is string violation)
                 {
                     // a valid address, an application protocol, and not the address of the application. A Tiny record is
                     // not judged here: GetViolation also refuses Tiny pools of applications that are not Tinyman validators
-                    // (issue #52), which stops new ones at ingest; the records stored before are cleaned up by issue #61
+                    // (issue #52), which stops new ones at ingest; the ones stored before are the KnownNonPools above
                     suspicious.Add((key, pool, violation));
                 }
             }
