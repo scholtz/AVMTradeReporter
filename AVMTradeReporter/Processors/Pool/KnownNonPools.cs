@@ -10,7 +10,9 @@ namespace AVMTradeReporter.Processors.Pool
     /// while algod may be slow or down, and kept finding ways to delete a real pool (PR #60).
     ///
     /// Address AND application id must match: a real pool registered later at one of the addresses is another application.
-    /// Each application exists on one network only, so the list needs no network check. An application the operator configured
+    /// Each application exists on one network only today. Ids are per network though, and an escrow address follows from the
+    /// id, so another network may one day have a real Pact / Biatec pool at the first one: only records labelled Tiny are
+    /// removed, and no Tiny pool of these applications is accepted on any network. An application the operator configured
     /// as a validator (AppConfiguration.TinymanValidatorAppIds) is never a non-pool: its events are accepted.
     /// </summary>
     public static class KnownNonPools

@@ -157,7 +157,7 @@ namespace AVMTradeReporter.Repository
         /// validator), which the events and the periodic refresh correct. That is decided on evidence, not on labels:
         /// algod shows the address holds Tiny pool state in the application (<see cref="HoldsTinyPoolStateAsync"/>).
         /// Without an answer from algod the record is kept.</item>
-        /// <item>one of the five stored records known to be no pool (<see cref="KnownNonPools"/>, issue #61).</item>
+        /// <item>one of the five stored Tiny records known to be no pool (<see cref="KnownNonPools"/>, issue #61).</item>
         /// </list>
         /// Other Tiny records with a valid key are not judged, whatever their application.
         /// The records of the first two kinds were written through the reload endpoint when it took the address from the query string
@@ -195,7 +195,7 @@ namespace AVMTradeReporter.Repository
                 {
                     reasons[key] = "its key is not a pool address";
                 }
-                else if (KnownNonPools.Contains(key, pool.PoolAppId))
+                else if (pool.Protocol == DEXProtocol.Tiny && KnownNonPools.Contains(key, pool.PoolAppId))
                 {
                     reasons[key] = "it is known to be no pool (issue #61)";
                 }

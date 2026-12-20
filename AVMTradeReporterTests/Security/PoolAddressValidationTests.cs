@@ -1233,6 +1233,21 @@ namespace AVMTradeReporterTests.Security
             Assert.That(KnownNonPools.Contains(address, appId), Is.True);
         }
 
+        [TestCase(DEXProtocol.Pact)]
+        [TestCase(DEXProtocol.Biatec)]
+        public async Task AStart_KeepsAnApplicationPoolWithTheIdOfAKnownNonPool(DEXProtocol protocol)
+        {
+            // application ids are per network and the escrow follows from the id: another network may have a real pool there
+            var (address, appId) = KnownNonPools.Records.First(r => Address.ForApplication(r.AppId).EncodeAsString() == r.Address);
+            using var elastic = new FakeElastic(new[] { new PoolModel { PoolAddress = address, PoolAppId = appId, Protocol = protocol } });
+            var repository = CreateRepository(elastic.CreateClient(), new LocalStateAlgod());
+
+            await repository.InitializeAsync(CancellationToken.None);
+
+            Assert.That(repository.GetCachedPool(address), Is.Not.Null);
+            Assert.That(elastic.DeletedIds, Is.Empty);
+        }
+
         [Test]
         public async Task AStart_KeepsAPoolOfAnotherApplicationAtTheAddressOfAKnownNonPool()
         {
