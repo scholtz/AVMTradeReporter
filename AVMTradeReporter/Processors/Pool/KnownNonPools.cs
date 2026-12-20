@@ -10,7 +10,8 @@ namespace AVMTradeReporter.Processors.Pool
     /// while algod may be slow or down, and kept finding ways to delete a real pool (PR #60).
     ///
     /// Address AND application id must match: a real pool registered later at one of the addresses is another application.
-    /// Each application exists on one network only, so the list needs no network check.
+    /// Each application exists on one network only, so the list needs no network check. An application the operator configured
+    /// as a validator (AppConfiguration.TinymanValidatorAppIds) is never a non-pool: its events are accepted.
     /// </summary>
     public static class KnownNonPools
     {
@@ -29,6 +30,6 @@ namespace AVMTradeReporter.Processors.Pool
 
         public static IReadOnlyCollection<(string Address, ulong AppId)> Records => _records;
 
-        public static bool Contains(string? address, ulong appId) => address != null && _records.Contains((address, appId));
+        public static bool Contains(string? address, ulong appId) => address != null && _records.Contains((address, appId)) && !TinymanValidators.IsValidator(appId);
     }
 }

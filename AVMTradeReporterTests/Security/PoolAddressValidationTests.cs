@@ -1218,6 +1218,22 @@ namespace AVMTradeReporterTests.Security
         }
 
         [Test]
+        public void AKnownNonPool_OfAConfiguredValidator_IsAPool()
+        {
+            var (address, appId) = KnownNonPools.Records.First(r => r.AppId == 771952088);
+            try
+            {
+                TinymanValidators.Configure("testnet-v1.0", new[] { appId });
+                Assert.That(KnownNonPools.Contains(address, appId), Is.False);
+            }
+            finally
+            {
+                TinymanValidators.Configure("mainnet-v1.0", null);
+            }
+            Assert.That(KnownNonPools.Contains(address, appId), Is.True);
+        }
+
+        [Test]
         public async Task AStart_KeepsAPoolOfAnotherApplicationAtTheAddressOfAKnownNonPool()
         {
             var address = KnownNonPools.Records.First().Address;
