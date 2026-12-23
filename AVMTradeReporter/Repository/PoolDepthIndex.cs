@@ -9,7 +9,7 @@ namespace AVMTradeReporter.Repository
     /// <see cref="Model.Configuration.AppConfiguration.OhlcMinPoolDepthFraction"/>).
     ///
     /// Both sides of a pool are valued at the pool's own price: in the TRUSTED asset of the other side (times its USD price)
-    /// for the USD series of an asset; see <see cref="PairDepth"/> for the pair series. In a full-range pool the two sides are
+    /// for the USD series of an asset; see <see cref="IsPairDeepEnough"/> for the pair series. In a full-range pool the two sides are
     /// worth the same; a concentrated pool near the edge of its range, or a price wall, holds nearly everything on one side.
     /// Hence the two readings:
     /// - the pool of the trade counts with its LARGER side: a million ALGO waiting at the range edge is no dust pool;
@@ -29,7 +29,7 @@ namespace AVMTradeReporter.Repository
         /// <summary>The value of both sides of a pool (or of one of them), once in units of asset A, once in units of asset B.</summary>
         private readonly record struct Depth(double InA, double InB);
 
-        private sealed record Snapshot(DateTimeOffset BuiltAt, Dictionary<ulong, double> AnchorPrices, Dictionary<ulong, double> BiggestByAsset, Dictionary<(ulong, ulong), double> BiggestByPair);
+        private sealed record Snapshot(DateTimeOffset BuiltAt, Dictionary<ulong, double> AnchorPrices, Dictionary<ulong, double> BiggestByAsset, Dictionary<(ulong, ulong), Depth> BiggestByPair);
 
         internal static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
 
@@ -75,15 +75,24 @@ namespace AVMTradeReporter.Repository
             return new Gate(
                 UsdA: IsUsdDeepEnough(snapshot, aId, bId, depth.InB),
                 UsdB: IsUsdDeepEnough(snapshot, bId, aId, depth.InA),
-                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || PairDepth((aId, bId), depth) >= biggestPair * _minFraction);
+                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || IsPairDeepEnough((aId, bId), depth, biggestPair));
         }
 
         /// <summary>
-        /// One number to compare the pools of a pair by, whatever price each of them has. In the trusted asset when the pair has
-        /// one, else the geometric mean of both sides: an amount of an untrusted token alone proves nothing - a pool of 0.01 ALGO
-        /// and 200 million of a worthless token would otherwise be the biggest of its pair.
+        /// A pair with a trusted asset is measured in it. Of two untrusted assets neither amount alone proves anything - anyone
+        /// can pool billions of a worthless token - so there a pool is dust only when the biggest one dwarfs it on BOTH sides.
         /// </summary>
-        private double PairDepth((ulong A, ulong B) pair, Depth depth)
+        private bool IsPairDeepEnough((ulong A, ulong B) pair, Depth depth, Depth biggest)
+        {
+            var enoughOfA = depth.InA >= biggest.InA * _minFraction;
+            var enoughOfB = depth.InB >= biggest.InB * _minFraction;
+            if (_trustedAssetIds.Contains(pair.A)) return enoughOfA;
+            if (_trustedAssetIds.Contains(pair.B)) return enoughOfB;
+            return enoughOfA || enoughOfB;
+        }
+
+        /// <summary>One number to find the biggest pool of a pair by: the trusted side, else the geometric mean of both.</summary>
+        private double PairRank((ulong A, ulong B) pair, Depth depth)
         {
             if (_trustedAssetIds.Contains(pair.A)) return depth.InA;
             if (_trustedAssetIds.Contains(pair.B)) return depth.InB;
@@ -130,7 +139,7 @@ namespace AVMTradeReporter.Repository
             }
 
             var byAsset = new Dictionary<ulong, double>();
-            var byPair = new Dictionary<(ulong, ulong), double>();
+            var byPair = new Dictionary<(ulong, ulong), Depth>();
             foreach (var address in _pools.GetAllPoolAddresses())
             {
                 var pool = _pools.GetCachedPool(address);
@@ -140,12 +149,13 @@ namespace AVMTradeReporter.Repository
 
                 if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
                 if (prices.TryGetValue(pair.A, out var priceA)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
-                RaiseTo(byPair, pair, PairDepth(pair, smaller));
+                var rank = PairRank(pair, smaller);
+                if (rank > 0 && (!byPair.TryGetValue(pair, out var biggest) || rank > PairRank(pair, biggest))) byPair[pair] = smaller;
             }
             return new Snapshot(DateTimeOffset.UtcNow, prices, byAsset, byPair);
         }
 
-        private static void RaiseTo<TKey>(Dictionary<TKey, double> target, TKey key, double value) where TKey : notnull
+        private static void RaiseTo(Dictionary<ulong, double> target, ulong key, double value)
         {
             if (value > 0 && (!target.TryGetValue(key, out var biggest) || value > biggest)) target[key] = value;
         }

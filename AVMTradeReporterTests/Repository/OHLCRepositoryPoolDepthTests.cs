@@ -126,15 +126,16 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(PairSeries(await BucketsAsync("DUST", Vote, 1_000_000, Folks, 7_700)), Is.False);
         }
 
-        [TestCase(Algo)]
-        [TestCase(Folks)]
-        public async Task PoolOfWorthlessTokens_IsNoYardstickForThePair(ulong counter)
+        [TestCase(Algo, 200_000_000)]
+        [TestCase(Folks, 200_000_000)]
+        [TestCase(Folks, 9_000_000_000_000)]
+        public async Task PoolOfWorthlessTokens_IsNoYardstickForThePair(ulong counter, long worthless)
         {
             const ulong token = 9_999_999_999UL;
             await SetAssetAsync(token, 0m);
             await AddPoolAsync("REAL", counter, 10_000, token, 1_000_000);
             // equal sides at its own absurd price
-            await AddPoolAsync("ABSURD", counter, 0.01m, token, 200_000_000);
+            await AddPoolAsync("ABSURD", counter, 0.01m, token, worthless);
 
             Assert.That(PairSeries(await BucketsAsync("REAL", counter, 1_000_000, token, 100_000_000)), Is.True);
         }
