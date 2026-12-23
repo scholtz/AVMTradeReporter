@@ -235,10 +235,18 @@ namespace AVMTradeReporter.Repository
                         {
                             _ = Task.Run(async () =>
                             {
+                                // The size of its pool decides whether a trade writes candles, so the trades of a pool that is
+                                // just being created wait for it - they alone: a late trade would overwrite a newer close.
+                                var ofNewPools = new List<Trade>();
                                 foreach (var trade in newlyCreatedTrades)
                                 {
-                                    // the size of its pool decides whether a trade writes candles: let a new pool load first
-                                    if (_poolRepository.GetCachedPool(trade.PoolAddress) == null) await poolUpdates;
+                                    if (_poolRepository.GetCachedPool(trade.PoolAddress) == null) ofNewPools.Add(trade);
+                                    else await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
+                                }
+                                if (ofNewPools.Count == 0) return;
+                                await poolUpdates.ContinueWith(_ => { }, TaskScheduler.Default); // done, failed or not
+                                foreach (var trade in ofNewPools)
+                                {
                                     await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
                             }, cancellationToken);

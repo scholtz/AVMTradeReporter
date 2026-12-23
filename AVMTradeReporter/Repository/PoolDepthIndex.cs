@@ -65,22 +65,28 @@ namespace AVMTradeReporter.Repository
         public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId, (decimal? A, decimal? B) anchors, ulong? decimalsA, ulong? decimalsB)
         {
             var snapshot = await GetSnapshotAsync(anchors.A.HasValue ? aId : null, anchors.B.HasValue ? bId : null);
-            Depth depth;
             var pool = _pools.GetCachedPool(trade.PoolAddress);
-            if (pool == null)
-            {
-                // The caller waits for the creation of a new pool, so this one could not be loaded. A high or low once written
-                // stays: nothing is written where an established pool exists - a new asset or pair has none.
-                depth = default;
-            }
-            else
-            {
-                if (ScamRatingPolicy.ShouldZeroBalances(pool.ScamRating)) return Gate.Closed;
-                // the trade's assets are not the pool's, or its size cannot be told: nothing to judge by
-                if (PairOf(pool) != (aId, bId) || !TryMeasure(AtTradeTime(pool, trade, pool.AssetIdA == aId ? (decimalsA, decimalsB) : (decimalsB, decimalsA)), out _, out depth)) return Gate.Open;
-            }
+            // The caller waits for the creation of a new pool, so this one could not be loaded. A high or low once written
+            // stays: nothing is written where an established pool exists - a new asset or pair has none.
+            if (pool == null) return Judge(default);
+            if (ScamRatingPolicy.ShouldZeroBalances(pool.ScamRating)) return Gate.Closed;
+            // the trade's assets are not the pool's: nothing to judge by
+            if (PairOf(pool) != (aId, bId)) return Gate.Open;
 
-            return new Gate(
+            // Big enough when it traded or big enough today. After an outage hours of old trades are replayed against pools already
+            // refreshed from the chain, and a candle not written now never is: a pool drained since was no dust then, and the
+            // early trades of a pool that has grown into the biggest one must not be measured against its present size.
+            var decimals = pool.AssetIdA == aId ? (decimalsA, decimalsB) : (decimalsB, decimalsA);
+            if (!TryMeasure(WithReserves(pool, null, decimals), out _, out var today)) return Gate.Open;
+            var gate = Judge(today);
+            if (ReportsReserves(pool, trade) && TryMeasure(WithReserves(pool, trade, decimals), out _, out var then))
+            {
+                var past = Judge(then);
+                gate = new Gate(gate.UsdA || past.UsdA, gate.UsdB || past.UsdB, gate.Pair || past.Pair);
+            }
+            return gate;
+
+            Gate Judge(Depth depth) => new(
                 UsdA: IsUsdDeepEnough(snapshot, aId, anchors.B, depth.InB),
                 UsdB: IsUsdDeepEnough(snapshot, bId, anchors.A, depth.InA),
                 Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || IsPairDeepEnough((aId, bId), depth, biggestPair));
@@ -182,20 +188,20 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// The pool with the reserves the trade left behind. After an outage hours of old trades are replayed against pools
-        /// already refreshed from the chain: a pool drained since was no dust pool then, and a candle not written now never is.
-        /// Where the trade does not report them (always 0 / 0 for tick pools) the pool's present ones stand in. A lone 0 is a real
-        /// state only of a concentrated pool, swapped to the bound of its range.
+        /// Whether the trade carries the reserves it left behind. Tick pools never do; a lone 0 is a real state only of a
+        /// concentrated pool, swapped to the bound of its range.
         /// </summary>
-        private static Pool AtTradeTime(Pool pool, Trade trade, (ulong? First, ulong? Second) decimals)
+        private static bool ReportsReserves(Pool pool, Trade trade) => pool.AMMType switch
         {
-            var reported = pool.AMMType switch
-            {
-                AMMType.TickBasedCLAMM => false,
-                AMMType.ConcentratedLiquidityAMM => trade.A > 0 || trade.B > 0,
-                _ => trade.A > 0 && trade.B > 0,
-            };
-            if (!reported && pool.AssetADecimals.HasValue && pool.AssetBDecimals.HasValue) return pool;
+            AMMType.TickBasedCLAMM => false,
+            AMMType.ConcentratedLiquidityAMM => trade.A > 0 || trade.B > 0,
+            _ => trade.A > 0 && trade.B > 0,
+        };
+
+        /// <summary>The pool with the reserves of the trade (null: its own), and with the given decimals where it has none.</summary>
+        private static Pool WithReserves(Pool pool, Trade? trade, (ulong? First, ulong? Second) decimals)
+        {
+            if (trade == null && pool.AssetADecimals.HasValue && pool.AssetBDecimals.HasValue) return pool;
             return new Pool
             {
                 AssetIdA = pool.AssetIdA,
@@ -204,10 +210,11 @@ namespace AVMTradeReporter.Repository
                 AssetBDecimals = pool.AssetBDecimals ?? decimals.Second,
                 Protocol = pool.Protocol,
                 AMMType = pool.AMMType,
-                A = reported ? trade.A : pool.A,
-                B = reported ? trade.B : pool.B,
-                StableA = reported ? trade.A : pool.StableA,
-                StableB = reported ? trade.B : pool.StableB,
+                A = trade?.A ?? pool.A,
+                B = trade?.B ?? pool.B,
+                StableA = trade?.A ?? pool.StableA,
+                StableB = trade?.B ?? pool.StableB,
+                LiquidityRanges = pool.LiquidityRanges,
                 CurrentPrice = PriceWithDecimals(pool, decimals),
                 Amplifier = pool.Amplifier,
                 WeightA = pool.WeightA,
@@ -229,13 +236,14 @@ namespace AVMTradeReporter.Repository
 
         /// <summary>
         /// Values both sides of the pool at its own price. False when that is not possible: unresolved decimals, or reserves that
-        /// are not known (a tick pool whose boxes could not be read is stored with 0 / 0).
+        /// are not known (a tick pool whose boxes could not be read starts at 0 / 0 and then only sums up its swaps).
         /// </summary>
         private static bool TryMeasure(Pool pool, out Depth smaller, out Depth larger)
         {
             smaller = larger = default;
             // Biatec keeps its amounts in a fixed scale; elsewhere amounts without decimals are off by powers of ten
             if (pool.Protocol != DEXProtocol.Biatec && (!pool.AssetADecimals.HasValue || !pool.AssetBDecimals.HasValue)) return false;
+            if (pool.AMMType == AMMType.TickBasedCLAMM && pool.LiquidityRanges == null) return false;
             var first = (double)pool.RealAmountA;
             var second = (double)pool.RealAmountB;
             if (first <= 0 && second <= 0) return false;

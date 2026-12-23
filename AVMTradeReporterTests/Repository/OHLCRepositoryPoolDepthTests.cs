@@ -185,7 +185,11 @@ namespace AVMTradeReporterTests.Repository
             // a tick pool whose boxes could not be read
             await AddPoolAsync("NORESERVES", Algo, 0, Usdc, 0, p => p.AMMType = AMMType.TickBasedCLAMM);
 
+            // ... and after its first swap, which is all it knows of its reserves
+            await AddPoolAsync("ONESWAP", Algo, 1, Usdc, 0, p => p.AMMType = AMMType.TickBasedCLAMM);
+
             Assert.That(await OffMarketAlgoAsync("NORESERVES"), Is.Not.Empty);
+            Assert.That(await OffMarketAlgoAsync("ONESWAP"), Is.Not.Empty);
         }
 
         [TestCase(true)]
@@ -200,6 +204,16 @@ namespace AVMTradeReporterTests.Repository
 
             Assert.That(await OffMarketAlgoAsync("DUST"), Is.Empty);
             Assert.That(await OffMarketAlgoAsync("DEEP"), Is.Not.Empty);
+        }
+
+        [Test]
+        public async Task ReplayedEarlyTradeOfAPoolThatGrew_WritesItsCandles()
+        {
+            await AddPoolAsync("GREW", Algo, 1_000_000, Usdc, 100_000);
+
+            var buckets = await BucketsAsync("GREW", Algo, 1_000_000, Usdc, 100_000, reserveA: 100_000_000, reserveB: 10_000_000);
+
+            Assert.That(buckets.Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
         }
 
         [Test]
@@ -252,6 +266,7 @@ namespace AVMTradeReporterTests.Repository
             p.Protocol = DEXProtocol.Pact;
             p.AMMType = AMMType.TickBasedCLAMM;
             p.CurrentPrice = price;
+            p.LiquidityRanges = new();
         };
 
         [Test]
