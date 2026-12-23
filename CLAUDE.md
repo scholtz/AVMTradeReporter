@@ -216,7 +216,8 @@ the +-50 % outlier band, all to be kept fixed:
   biggest pool writes no candle, price and volume. Measured per series: the USD series against the asset's biggest pool
   with a trusted asset (FOLKS/ALGO prices FOLKS but not ALGO), the pair series against the pair's biggest pool. The
   pool of the trade counts with its larger side, the yardstick with its smaller one - a one-sided CLAMM order is neither
-  dust nor a market. Unmeasurable pools pass; a pool not in the cache yet passes only where no other pool exists.
+  dust nor a market. Unmeasurable pools pass; a pool that could not be loaded passes only where no other pool exists. Only a
+  program shared by 10+ pools sets a yardstick, else one fake contract (issue #59) could silence a major pair.
 
 `OhlcUsdRepairService` rebuilds USD candles from pair candles, which know none of this, so it must never run without its
 run-once marker (it is skipped when Redis is off, as in Algorand production).

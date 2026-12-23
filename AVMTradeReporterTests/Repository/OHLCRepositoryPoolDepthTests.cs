@@ -29,6 +29,11 @@ namespace AVMTradeReporterTests.Repository
             await SetAssetAsync(Usdc, 1m);
             await SetAssetAsync(Folks, 2.4m);
             await SetAssetAsync(Vote, 0.016m);
+            // the deployed program of every pool here is a common one
+            for (var i = 0UL; i < PoolDepthIndex.MinPoolsOfYardstickProgram; i++)
+            {
+                await AddPoolAsync($"OTHER{i}", 7_000_000_000 + 2 * i, 1, 7_000_000_001 + 2 * i, 1);
+            }
         }
 
         private async Task SetAssetAsync(ulong id, decimal price)
@@ -50,6 +55,7 @@ namespace AVMTradeReporterTests.Repository
                 AssetIdB = assetB,
                 AssetADecimals = 6,
                 AssetBDecimals = 6,
+                ApprovalProgramHash = "common",
                 A = (ulong)(realA * 1_000_000m),
                 B = (ulong)(realB * 1_000_000m),
             };
@@ -277,6 +283,61 @@ namespace AVMTradeReporterTests.Repository
             await AddPoolAsync("NODECIMALS", Algo, 10_000, Usdc, 1_000, p => p.AssetADecimals = p.AssetBDecimals = null);
 
             Assert.That(await OffMarketAlgoAsync("REAL"), Is.Not.Empty);
+        }
+
+        [Test]
+        public async Task PoolOfAnUncommonProgram_IsNoYardstick()
+        {
+            // a look-alike contract claims whatever reserves it likes (issue #59)
+            await AddPoolAsync("REAL", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("FAKE", Algo, 1_000_000_000, Usdc, 100_000_000, p => p.ApprovalProgramHash = "own");
+            await AddPoolAsync("DUST", Algo, 100, Usdc, 10);
+
+            Assert.That((await OffMarketAlgoAsync("REAL")).Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
+            Assert.That(await OffMarketAlgoAsync("DUST"), Is.Empty, "the real pool stays the yardstick");
+        }
+
+        [Test]
+        public async Task AnchorPricedAfterTheScan_IsJudgedAtOnce()
+        {
+            await AddPoolAsync("BIG", Folks, 14_800, Algo, 350_000);
+            await AddPoolAsync("DUST", Folks, 0.01m, Algo, 0.24m);
+            await SetAssetAsync(Algo, 0m);
+            var repo = new OHLCRepository(null!, null!, _assets, Options.Create(new AppConfiguration()), null, _pools);
+            var trade = new Trade
+            {
+                PoolAddress = "DUST",
+                AssetIdIn = Folks,
+                AssetIdOut = Algo,
+                AssetAmountIn = 1_000,
+                AssetAmountOut = 27_000,
+                Timestamp = DateTimeOffset.Parse("2026-12-22T02:30:00Z"),
+            };
+
+            Assert.That(await repo.GetIntervalBuckets(trade), Is.Empty);
+            await SetAssetAsync(Algo, 0.1m);
+            Assert.That(await repo.GetIntervalBuckets(trade), Is.Empty);
+        }
+
+        [Test]
+        public async Task TickPoolCachedWithoutDecimals_IsMeasuredAtItsRealPrice()
+        {
+            const ulong eight = 5_000_000_000UL;
+            await SetAssetAsync(eight, 0m);
+            var asset = await _assets.GetAssetAsync(eight);
+            asset!.Params.Decimals = 8;
+            await _assets.SetAssetAsync(asset);
+            await AddPoolAsync("BIG", Folks, 10_000, eight, 0, p => { p.AssetBDecimals = 8; p.B = 1_000_000_000_000; });
+            // 0.02 % of BIG; its price was computed with both decimals taken as 0: 100x too high
+            await AddPoolAsync("DUST", Folks, 2, eight, 0, p =>
+            {
+                TickPool(100m)(p);
+                p.AssetADecimals = p.AssetBDecimals = null;
+                p.B = 200_000_000;
+            });
+
+            Assert.That(PairSeries(await BucketsAsync("DUST", Folks, 1_000_000, eight, 110_000_000)), Is.False);
+            Assert.That(PairSeries(await BucketsAsync("BIG", Folks, 1_000_000, eight, 100_000_000)), Is.True);
         }
 
         [Test]

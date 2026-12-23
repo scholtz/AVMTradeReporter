@@ -218,9 +218,10 @@ namespace AVMTradeReporter.Repository
                         }
 
                         // Update pools from all confirmed trades in background
+                        var poolUpdates = Task.CompletedTask;
                         if (successfulTrades.Count > 0)
                         {
-                            _ = Task.Run(async () =>
+                            poolUpdates = Task.Run(async () =>
                             {
                                 foreach (var trade in successfulTrades)
                                 {
@@ -236,6 +237,8 @@ namespace AVMTradeReporter.Repository
                             {
                                 foreach (var trade in newlyCreatedTrades)
                                 {
+                                    // the size of its pool decides whether a trade writes candles: let a new pool load first
+                                    if (_poolRepository.GetCachedPool(trade.PoolAddress) == null) await poolUpdates;
                                     await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
                             }, cancellationToken);

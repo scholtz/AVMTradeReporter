@@ -31,6 +31,13 @@ namespace AVMTradeReporter.Repository
 
         private sealed record Snapshot(DateTimeOffset BuiltAt, Dictionary<ulong, double> AnchorPrices, Dictionary<ulong, double> BiggestByAsset, Dictionary<(ulong, ulong), Depth> BiggestByPair);
 
+        /// <summary>
+        /// A Pact or Biatec shaped application can claim any reserves (issue #59), and as the yardstick one such fake would stop the
+        /// candles of every real pool. Its own program sets it apart: genuine deployments run the same program many times over
+        /// (mainnet: all pools that are the biggest of a major asset share theirs with 40 to 9 000 others).
+        /// </summary>
+        internal const int MinPoolsOfYardstickProgram = 10;
+
         internal static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
 
         private readonly IPoolRepository _pools;
@@ -50,19 +57,20 @@ namespace AVMTradeReporter.Repository
 
         /// <summary>Which series of the pair <paramref name="aId"/> &lt; <paramref name="bId"/> a trade in the pool may write.</summary>
         /// <param name="trade">The trade.</param>
+        /// <param name="anchors">USD price of A and of B where they are trusted anchors, as the candles of this trade use them.</param>
         /// <param name="aId">Lower asset id of the pair.</param>
         /// <param name="bId">Higher asset id of the pair.</param>
         /// <param name="decimalsA">Decimals of A, for a pool stored without them: a new pool is cached before they are resolved.</param>
         /// <param name="decimalsB">Decimals of B.</param>
-        public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId, ulong? decimalsA, ulong? decimalsB)
+        public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId, (decimal? A, decimal? B) anchors, ulong? decimalsA, ulong? decimalsB)
         {
-            var snapshot = await GetSnapshotAsync();
+            var snapshot = await GetSnapshotAsync(anchors.A.HasValue ? aId : null, anchors.B.HasValue ? bId : null);
             Depth depth;
             var pool = _pools.GetCachedPool(trade.PoolAddress);
             if (pool == null)
             {
-                // Not loaded yet: the first trades of a new pool run beside its creation. Its size is unknown, and a high or low
-                // once written stays, so it has to wait where an established pool exists - a new asset or pair has none.
+                // The caller waits for the creation of a new pool, so this one could not be loaded. A high or low once written
+                // stays: nothing is written where an established pool exists - a new asset or pair has none.
                 depth = default;
             }
             else
@@ -73,8 +81,8 @@ namespace AVMTradeReporter.Repository
             }
 
             return new Gate(
-                UsdA: IsUsdDeepEnough(snapshot, aId, bId, depth.InB),
-                UsdB: IsUsdDeepEnough(snapshot, bId, aId, depth.InA),
+                UsdA: IsUsdDeepEnough(snapshot, aId, anchors.B, depth.InB),
+                UsdB: IsUsdDeepEnough(snapshot, bId, anchors.A, depth.InA),
                 Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || IsPairDeepEnough((aId, bId), depth, biggestPair));
         }
 
@@ -99,18 +107,22 @@ namespace AVMTradeReporter.Repository
             return Math.Sqrt(depth.InA) * Math.Sqrt(depth.InB);
         }
 
-        private bool IsUsdDeepEnough(Snapshot snapshot, ulong assetId, ulong counterId, double depthInCounter)
+        private bool IsUsdDeepEnough(Snapshot snapshot, ulong assetId, decimal? counterPrice, double depthInCounter)
         {
-            if (!snapshot.AnchorPrices.TryGetValue(counterId, out var counterPrice)) return true; // writes no USD candle anyway
-            return !snapshot.BiggestByAsset.TryGetValue(assetId, out var biggest) || depthInCounter * counterPrice >= biggest * _minFraction;
+            if (counterPrice is not { } price) return true; // writes no USD candle anyway
+            return !snapshot.BiggestByAsset.TryGetValue(assetId, out var biggest) || depthInCounter * (double)price >= biggest * _minFraction;
         }
 
-        private async Task<Snapshot> GetSnapshotAsync()
+        private async Task<Snapshot> GetSnapshotAsync(ulong? anchorA, ulong? anchorB)
         {
+            // an anchor priced after the build has no yardsticks in it yet
+            bool Knows(Snapshot s, ulong? anchor) => anchor is not { } id || s.AnchorPrices.ContainsKey(id);
+            bool Fresh(Snapshot s) => DateTimeOffset.UtcNow - s.BuiltAt < MaxAge && Knows(s, anchorA) && Knows(s, anchorB);
+
             var current = _snapshot;
-            if (current != null && DateTimeOffset.UtcNow - current.BuiltAt < MaxAge) return current;
-            // one builder at a time; the others go on with the previous snapshot, only the very first build is waited for
-            if (current != null)
+            if (current != null && Fresh(current)) return current;
+            // one builder at a time; the others go on with the previous snapshot, only a build the trade cannot do without is waited for
+            if (current != null && Knows(current, anchorA) && Knows(current, anchorB))
             {
                 if (!await _buildLock.WaitAsync(0)) return current;
             }
@@ -121,7 +133,7 @@ namespace AVMTradeReporter.Repository
             try
             {
                 current = _snapshot;
-                if (current != null && DateTimeOffset.UtcNow - current.BuiltAt < MaxAge) return current;
+                if (current != null && Fresh(current)) return current;
                 return _snapshot = await BuildAsync();
             }
             finally
@@ -140,11 +152,13 @@ namespace AVMTradeReporter.Repository
 
             var byAsset = new Dictionary<ulong, double>();
             var byPair = new Dictionary<(ulong, ulong), Depth>();
-            foreach (var address in _pools.GetAllPoolAddresses())
+            var pools = _pools.GetAllPoolAddresses().Select(_pools.GetCachedPool).OfType<Pool>().ToList();
+            var genuine = pools.Where(p => !string.IsNullOrEmpty(p.ApprovalProgramHash)).GroupBy(p => p.ApprovalProgramHash)
+                .Where(g => g.Count() >= MinPoolsOfYardstickProgram).Select(g => g.Key).ToHashSet();
+            foreach (var pool in pools)
             {
-                var pool = _pools.GetCachedPool(address);
                 // a price wall is an order, not a market
-                if (pool == null || pool.HasZeroWidthPriceRange || PairOf(pool) is not { } pair) continue;
+                if (pool.HasZeroWidthPriceRange || !genuine.Contains(pool.ApprovalProgramHash) || PairOf(pool) is not { } pair) continue;
                 if (!TryMeasure(pool, out var smaller, out _)) continue;
 
                 if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
@@ -194,13 +208,23 @@ namespace AVMTradeReporter.Repository
                 B = reported ? trade.B : pool.B,
                 StableA = reported ? trade.A : pool.StableA,
                 StableB = reported ? trade.B : pool.StableB,
-                CurrentPrice = pool.CurrentPrice,
+                CurrentPrice = PriceWithDecimals(pool, decimals),
                 Amplifier = pool.Amplifier,
                 WeightA = pool.WeightA,
                 WeightB = pool.WeightB,
                 PMin = pool.PMin,
                 PMax = pool.PMax,
             };
+        }
+
+        /// <summary>The price of a tick pool cached before its decimals were known was computed as if they were 0.</summary>
+        private static decimal? PriceWithDecimals(Pool pool, (ulong? First, ulong? Second) decimals)
+        {
+            if (pool.CurrentPrice is not { } price) return null;
+            var exponent = (pool.AssetADecimals.HasValue ? 0 : (int)(decimals.First ?? 0)) - (pool.AssetBDecimals.HasValue ? 0 : (int)(decimals.Second ?? 0));
+            if (exponent == 0) return price;
+            var scaled = (double)price * Math.Pow(10, exponent);
+            return scaled < (double)decimal.MaxValue ? (decimal)scaled : null; // null: not measurable
         }
 
         /// <summary>
