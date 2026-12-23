@@ -38,6 +38,9 @@ namespace AVMTradeReporter.Repository
         /// </summary>
         internal const int MinPoolsOfYardstickProgram = 10;
 
+        /// <summary>How far the cached prices of two trusted assets may be from the price of a pool between them (+-50 %).</summary>
+        private const double MaxAnchorDisagreement = 1.5;
+
         internal static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
 
         private readonly IPoolRepository _pools;
@@ -164,8 +167,13 @@ namespace AVMTradeReporter.Repository
                 if (pool.HasZeroWidthPriceRange || !genuine.Contains(pool.ApprovalProgramHash) || PairOf(pool) is not { } pair) continue;
                 if (!TryMeasure(WithReserves(pool, null, default), out var smaller, out _)) continue;
 
-                if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
-                if (prices.TryGetValue(pair.A, out var priceA)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
+                var knowsA = prices.TryGetValue(pair.A, out var priceA);
+                var knowsB = prices.TryGetValue(pair.B, out var priceB);
+                // two anchors whose prices contradict the pool: one of them is wrong, and it would inflate the yardstick
+                var contradicts = knowsA && knowsB && smaller.InA > 0
+                    && smaller.InB * priceB / (smaller.InA * priceA) is var ratio && (ratio > MaxAnchorDisagreement || ratio < 1 / MaxAnchorDisagreement);
+                if (knowsB && !contradicts) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
+                if (knowsA && !contradicts) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
                 var rank = PairRank(pair, smaller);
                 if (rank > 0 && (!byPair.TryGetValue(pair, out var biggest) || rank > PairRank(pair, biggest))) byPair[pair] = smaller;
             }
@@ -262,8 +270,9 @@ namespace AVMTradeReporter.Repository
             if (first <= 0 && second <= 0) return pool.AMMType == AMMType.TickBasedCLAMM && pool.LiquidityRanges != null;
             var virtualFirst = (double)pool.VirtualAmountA;
             var virtualSecond = (double)pool.VirtualAmountB;
-            if (pool.AMMType == AMMType.TickBasedCLAMM && pool.CurrentPrice is > 0 and var tickPrice)
+            if (pool.AMMType == AMMType.TickBasedCLAMM)
             {
+                if (pool.CurrentPrice is not (> 0 and var tickPrice)) return false;
                 // its virtual amounts are products of the real ones: 0 once a side is used up, while the price is still known
                 (virtualFirst, virtualSecond) = (1, (double)tickPrice);
             }

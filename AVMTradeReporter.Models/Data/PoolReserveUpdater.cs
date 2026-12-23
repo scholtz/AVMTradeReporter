@@ -125,14 +125,17 @@ namespace AVMTradeReporter.Models.Data
             {
                 pool.MarkEventApplied(liquidityEvent: true);
             }
+            // a one-sided deposit or withdrawal changes, and so reports, only one reserve: the other one is unchanged, not 0
+            var reserveA = liquidity.A == 0 && liquidity.B > 0 && liquidity.AssetAmountA == 0 ? pool.A ?? 0 : liquidity.A;
+            var reserveB = liquidity.B == 0 && liquidity.A > 0 && liquidity.AssetAmountB == 0 ? pool.B ?? 0 : liquidity.B;
             if (!IsDeltaTracked(pool, liquidity.A, liquidity.B))
             {
-                SetReserves(pool, liquidity.A, liquidity.B, liquidity.L);
+                SetReserves(pool, reserveA, reserveB, liquidity.L);
                 return;
             }
             if (liquidity.A > 0 || liquidity.B > 0)
             {
-                SetReserves(pool, liquidity.A, liquidity.B, liquidity.L);
+                SetReserves(pool, reserveA, reserveB, liquidity.L);
                 return;
             }
             if (liquidity.Direction == LiquidityDirection.DepositLiquidity)

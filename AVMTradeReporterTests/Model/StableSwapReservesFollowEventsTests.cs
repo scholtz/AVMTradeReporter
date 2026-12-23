@@ -54,6 +54,19 @@ namespace AVMTradeReporterTests.Model
         }
 
         [Test]
+        public void OneSidedLiquidity_KeepsTheOtherReserve()
+        {
+            var pool = new PoolModel { AMMType = AMMType.ConcentratedLiquidityAMM, Protocol = DEXProtocol.Biatec, A = 700, B = 900 };
+
+            PoolReserveUpdater.ApplyLiquidity(pool, new Liquidity { A = 0, B = 1_000, AssetAmountB = 100 });
+            Assert.That((pool.A, pool.B), Is.EqualTo(((ulong?)700, (ulong?)1_000)));
+
+            // a withdrawal that really empties a side
+            PoolReserveUpdater.ApplyLiquidity(pool, new Liquidity { A = 0, B = 500, AssetAmountA = 700, AssetAmountB = 500, Direction = LiquidityDirection.WithdrawLiquidity });
+            Assert.That((pool.A, pool.B), Is.EqualTo(((ulong?)0, (ulong?)500)));
+        }
+
+        [Test]
         public void ReserveMissingInTheEvent_KeepsTheStableOne()
         {
             var pool = StablePool(1_000_000_000, 1_000_000_000);

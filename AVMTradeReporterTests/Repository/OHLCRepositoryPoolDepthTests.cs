@@ -396,6 +396,26 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
+        public async Task TickPoolWithoutAUsablePrice_IsNoYardstick()
+        {
+            await AddPoolAsync("REAL", Algo, 10_000, Usdc, 1_000);
+            await AddPoolAsync("EXTREME", Algo, 0.000001m, Usdc, 1_000_000, p => { TickPool(1m)(p); p.CurrentPrice = null; });
+
+            Assert.That((await OffMarketAlgoAsync("REAL")).Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
+        }
+
+        [Test]
+        public async Task PoolOfAMispricedAnchor_IsNoYardstick()
+        {
+            const ulong goBtc = 386192725UL; // trusted
+            await SetAssetAsync(goBtc, 60_000_000m); // cached 1000x too high
+            await AddPoolAsync("REAL", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("BTC", Algo, 600_000, goBtc, 1);
+
+            Assert.That(Usd(await OffMarketAlgoAsync("REAL"), Algo), Is.True);
+        }
+
+        [Test]
         public async Task PriceWall_IsNoYardstick()
         {
             await AddPoolAsync("REAL", Algo, 10_000, Usdc, 1_000);
