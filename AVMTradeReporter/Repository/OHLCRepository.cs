@@ -83,7 +83,9 @@ namespace AVMTradeReporter.Repository
                             {"volumeBase", new DoubleNumberProperty()},
                             {"volumeQuote", new DoubleNumberProperty()},
                             {"trades", new LongNumberProperty()},
-                            {"lastUpdated", new DateProperty()}
+                            {"lastUpdated", new DateProperty()},
+                            {"openAt", new LongNumberProperty()},
+                            {"closeAt", new LongNumberProperty()}
                         }
                     }
                 }
@@ -348,10 +350,35 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>
+        /// Adds a trade to its candle. Open and close go by the time of the trade, not by the order of the writes: batches are
+        /// written side by side, and the trades of a new pool wait until it is loaded. Of trades of one block the last written
+        /// closes. Candles without the times (older ones) keep their open and take the next close.
+        /// </summary>
+        private const string UpdateScript =
+            "if (ctx._source.open == null || ctx._source.open == 0 || (ctx._source.openAt != null && params.t < ctx._source.openAt)) { ctx._source.open = params.p; ctx._source.openAt = params.t; }" +
+            "if (ctx._source.high == null || ctx._source.high < params.p) { ctx._source.high = params.p; }" +
+            "if (ctx._source.low == null || ctx._source.low > params.p) { ctx._source.low = params.p; }" +
+            "if (ctx._source.closeAt == null || params.t >= ctx._source.closeAt) { ctx._source.close = params.p; ctx._source.closeAt = params.t; }" +
+            "ctx._source.volumeBase = (ctx._source.volumeBase == null ? 0 : ctx._source.volumeBase) + params.vb;" +
+            "ctx._source.volumeQuote = (ctx._source.volumeQuote == null ? 0 : ctx._source.volumeQuote) + params.vq;" +
+            "ctx._source.trades = (ctx._source.trades == null ? 0 : ctx._source.trades) + 1;" +
+            "ctx._source.lastUpdated = params.now;";
+
         public async Task UpdateFromTradeAsync(Trade trade, CancellationToken cancellationToken)
         {
             if (trade.TradeState != Models.Data.Enums.TxState.Confirmed) return;
-            var buckets = await GetIntervalBuckets(trade);
+            IEnumerable<BucketSpec> buckets;
+            try
+            {
+                buckets = await GetIntervalBuckets(trade);
+            }
+            catch (OverflowException ex)
+            {
+                // a price beyond decimal (19-decimal dust against a huge 0-decimal amount): it must not stop the trades behind it
+                _logger.LogDebug(ex, "Trade {txId} has no representable price, no candles written", trade.TxId);
+                return;
+            }
             if (!buckets.Any()) return;
 
             await PublishTicksAsync(buckets, trade, cancellationToken);
@@ -360,16 +387,9 @@ namespace AVMTradeReporter.Repository
 
             var bulkRequest = new BulkRequest("ohlc") { Operations = new BulkOperationsCollection() };
             var now = DateTimeOffset.UtcNow.UtcDateTime;
+            var tradedAt = trade.Timestamp!.Value.ToUnixTimeMilliseconds(); // no buckets without a timestamp
             foreach (var b in buckets)
             {
-                var script = "if (ctx._source.open == null) { ctx._source.open = params.p; } else if (ctx._source.open == 0) { ctx._source.open = params.p; }" +
-                             "if (ctx._source.high == null || ctx._source.high < params.p) { ctx._source.high = params.p; }" +
-                             "if (ctx._source.low == null || ctx._source.low > params.p) { ctx._source.low = params.p; }" +
-                             "ctx._source.close = params.p;" +
-                             "ctx._source.volumeBase = (ctx._source.volumeBase == null ? 0 : ctx._source.volumeBase) + params.vb;" +
-                             "ctx._source.volumeQuote = (ctx._source.volumeQuote == null ? 0 : ctx._source.volumeQuote) + params.vq;" +
-                             "ctx._source.trades = (ctx._source.trades == null ? 0 : ctx._source.trades) + 1;" +
-                             "ctx._source.lastUpdated = params.now;";
                 var upsert = new OHLC
                 {
                     AssetIdA = b.AssetIdA,
@@ -384,7 +404,9 @@ namespace AVMTradeReporter.Repository
                     VolumeBase = b.VolumeBase,
                     VolumeQuote = b.VolumeQuote,
                     Trades = 1,
-                    LastUpdated = b.BucketStart
+                    LastUpdated = b.BucketStart,
+                    OpenAt = tradedAt,
+                    CloseAt = tradedAt
                 };
                 bulkRequest.Operations.Add(new BulkUpdateOperation<OHLC, object>(upsert)
                 {
@@ -392,13 +414,14 @@ namespace AVMTradeReporter.Repository
                     Index = "ohlc",
                     Script = new Script
                     {
-                        Source = script,
+                        Source = UpdateScript,
                         Params = new Dictionary<string, object>
                         {
                             {"p", (double)b.Price},
                             {"vb", (double)b.VolumeBase},
                             {"vq", (double)b.VolumeQuote},
-                            {"now", now}
+                            {"now", now},
+                            {"t", tradedAt}
                         }
                     },
                     Upsert = upsert

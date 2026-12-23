@@ -258,7 +258,8 @@ namespace AVMTradeReporter.Repository
             if (pool.Protocol != DEXProtocol.Biatec && (!pool.AssetADecimals.HasValue || !pool.AssetBDecimals.HasValue)) return false;
             var first = (double)pool.RealAmountA;
             var second = (double)pool.RealAmountB;
-            if (first <= 0 && second <= 0) return false;
+            // both 0: a tick pool with its ranges read is known to be empty, elsewhere the reserves are just not known
+            if (first <= 0 && second <= 0) return pool.AMMType == AMMType.TickBasedCLAMM && pool.LiquidityRanges != null;
             var virtualFirst = (double)pool.VirtualAmountA;
             var virtualSecond = (double)pool.VirtualAmountB;
             if (pool.AMMType == AMMType.TickBasedCLAMM && pool.CurrentPrice is > 0 and var tickPrice)

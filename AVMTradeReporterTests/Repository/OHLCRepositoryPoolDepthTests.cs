@@ -156,6 +156,15 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
+        public async Task EmptiedTickPool_WritesNoCandle()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("EMPTY", Algo, 0, Usdc, 0, TickPool(0.112m));
+
+            Assert.That(await OffMarketAlgoAsync("EMPTY"), Is.Empty);
+        }
+
+        [Test]
         public async Task ReplayedTrade_IsJudgedByTheReservesOfItsTime()
         {
             await AddPoolAsync("NEWMAIN", Algo, 1_000_000, Usdc, 100_000);

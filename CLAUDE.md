@@ -222,6 +222,10 @@ the +-50 % outlier band, all to be kept fixed:
 `OhlcUsdRepairService` rebuilds USD candles from pair candles, which know none of this, so it must never run without its
 run-once marker (it is skipped when Redis is off, as in Algorand production).
 
+Candles are not written in trade order (batches run side by side, trades of a new pool wait for it), so open and close go
+by `openAt` / `closeAt` in the update script. A script error stops all candles and only logs: after changing it run
+`OHLCRepositoryElasticTests` against a throwaway Elasticsearch.
+
 How it was found: rebuild the candles from `api/trade` with the counter asset's own market price. Where the rebuilt
 candle has the stored wick, the trade amounts are wrong (compare with the reserves `a`/`b` of the trade); where it has
 not, the cached anchor price was wrong. Tests: `FixedOutputSwapRefundTests`, `StableSwapReservesFollowEventsTests`,
