@@ -351,9 +351,17 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
+        /// Sorts trades by time and, as all trades of a block share its timestamp (whole seconds), by their place in the block.
+        /// Only for trades with a timestamp; others write no candle.
+        /// </summary>
+        internal static long TradeOrder(Trade trade) =>
+            trade.Timestamp!.Value.ToUnixTimeSeconds() * 1_000_000_000L
+            + (long)Math.Min(trade.TxnIndex ?? 0, 99_999UL) * 10_000L
+            + Math.Min(trade.EventIndex ?? 0, 9_999U);
+
+        /// <summary>
         /// Adds a trade to its candle. Open and close go by the time of the trade, not by the order of the writes: batches are
-        /// written side by side, and the trades of a new pool wait until it is loaded. Of trades of one block the last written
-        /// closes. Candles without the times (older ones) keep their open and take the next close.
+        /// written side by side, and the trades of a new pool wait until it is loaded. Candles without the times (older ones) keep their open and take the next close.
         /// </summary>
         private const string UpdateScript =
             "if (ctx._source.open == null || ctx._source.open == 0 || (ctx._source.openAt != null && params.t < ctx._source.openAt)) { ctx._source.open = params.p; ctx._source.openAt = params.t; }" +
@@ -387,7 +395,7 @@ namespace AVMTradeReporter.Repository
 
             var bulkRequest = new BulkRequest("ohlc") { Operations = new BulkOperationsCollection() };
             var now = DateTimeOffset.UtcNow.UtcDateTime;
-            var tradedAt = trade.Timestamp!.Value.ToUnixTimeMilliseconds(); // no buckets without a timestamp
+            var tradedAt = TradeOrder(trade);
             foreach (var b in buckets)
             {
                 var upsert = new OHLC

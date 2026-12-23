@@ -58,6 +58,24 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
+        public async Task TradesOfOneBlock_KeepTheOrderOfTheBlock()
+        {
+            var client = Client();
+            var repo = new OHLCRepository(client, NullLogger<OHLCRepository>.Instance);
+            var asset = (ulong)Random.Shared.Next(1, 30_000_000);
+
+            foreach (var (txn, price) in new[] { (40UL, 100UL), (3UL, 104UL), (20UL, 102UL) })
+            {
+                var trade = At(asset, 10, price);
+                trade.TxnIndex = txn;
+                await repo.UpdateFromTradeAsync(trade, CancellationToken.None);
+            }
+
+            var candle = await CandleAsync(client, asset);
+            Assert.That((candle.Open, candle.Close, candle.Trades), Is.EqualTo(((decimal?)104, (decimal?)100, (long?)3)));
+        }
+
+        [Test]
         public async Task CandleWithoutTradeTimes_KeepsItsOpenAndTakesTheNextClose()
         {
             var client = Client();

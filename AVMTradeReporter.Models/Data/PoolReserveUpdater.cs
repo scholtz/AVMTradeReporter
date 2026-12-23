@@ -126,8 +126,8 @@ namespace AVMTradeReporter.Models.Data
                 pool.MarkEventApplied(liquidityEvent: true);
             }
             // a one-sided deposit or withdrawal changes, and so reports, only one reserve: the other one is unchanged, not 0
-            var reserveA = liquidity.A == 0 && liquidity.B > 0 && liquidity.AssetAmountA == 0 ? pool.A ?? 0 : liquidity.A;
-            var reserveB = liquidity.B == 0 && liquidity.A > 0 && liquidity.AssetAmountB == 0 ? pool.B ?? 0 : liquidity.B;
+            var reserveA = liquidity.A == 0 && liquidity.B > 0 && AmountOf(pool.AssetIdA, liquidity, liquidity.AssetAmountA) == 0 ? pool.A ?? 0 : liquidity.A;
+            var reserveB = liquidity.B == 0 && liquidity.A > 0 && AmountOf(pool.AssetIdB, liquidity, liquidity.AssetAmountB) == 0 ? pool.B ?? 0 : liquidity.B;
             if (!IsDeltaTracked(pool, liquidity.A, liquidity.B))
             {
                 SetReserves(pool, reserveA, reserveB, liquidity.L);
@@ -148,6 +148,16 @@ namespace AVMTradeReporter.Models.Data
                 Subtract(pool, liquidity.AssetIdA, liquidity.AssetAmountA);
                 Subtract(pool, liquidity.AssetIdB, liquidity.AssetAmountB);
             }
+        }
+
+        /// <summary>
+        /// The amount of a pool's asset an event moved. A withdrawal lists what was paid out in that order, so a payout of asset B
+        /// alone stands first; the position counts only for a pool whose assets are not known.
+        /// </summary>
+        private static ulong AmountOf(ulong? assetId, Liquidity liquidity, ulong byPosition)
+        {
+            if (assetId is not { } id) return byPosition;
+            return (liquidity.AssetIdA == id ? liquidity.AssetAmountA : 0) + (liquidity.AssetIdB == id ? liquidity.AssetAmountB : 0);
         }
 
         /// <summary>

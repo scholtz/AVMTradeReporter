@@ -67,6 +67,17 @@ namespace AVMTradeReporterTests.Model
         }
 
         [Test]
+        public void WithdrawalOfTheSecondAssetOnly_KeepsTheFirstReserve()
+        {
+            var pool = new PoolModel { AMMType = AMMType.OldAMM, Protocol = DEXProtocol.Tiny, AssetIdA = 77, AssetIdB = 0, A = 700, B = 900 };
+
+            // the only payout stands first
+            PoolReserveUpdater.ApplyLiquidity(pool, new Liquidity { A = 0, B = 800, AssetIdA = 0, AssetAmountA = 100, Direction = LiquidityDirection.WithdrawLiquidity });
+
+            Assert.That((pool.A, pool.B), Is.EqualTo(((ulong?)700, (ulong?)800)));
+        }
+
+        [Test]
         public void ReserveMissingInTheEvent_KeepsTheStableOne()
         {
             var pool = StablePool(1_000_000_000, 1_000_000_000);
