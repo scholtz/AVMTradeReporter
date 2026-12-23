@@ -415,6 +415,21 @@ namespace AVMTradeReporterTests.Repository
             Assert.That(Usd(await OffMarketAlgoAsync("REAL"), Algo), Is.True);
         }
 
+        [TestCase(Folks)]
+        [TestCase(Vote)]
+        public async Task PoolOfAMispricedAnchor_IsNoYardstickForAnyAsset(ulong asset)
+        {
+            const ulong goBtc = 386192725UL; // trusted
+            await SetAssetAsync(goBtc, 60_000_000m); // cached 1000x too high
+            await SetAssetAsync(asset, 2.4m);
+            await AddPoolAsync("BTCMAIN", Algo, 6_000_000, goBtc, 10);
+            await AddPoolAsync("REAL", Algo, 350_000, asset, 14_800);
+            // off its own market, so that it agrees with the wrong price as well
+            await AddPoolAsync("BTC", asset, 1_000_000, goBtc, 0.04m);
+
+            Assert.That(Usd(await BucketsAsync("REAL", asset, 1_000_000, Algo, 24_000_000), asset), Is.True);
+        }
+
         [Test]
         public async Task PriceWall_IsNoYardstick()
         {

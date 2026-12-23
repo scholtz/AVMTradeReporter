@@ -10,7 +10,6 @@ using Elastic.Clients.Elasticsearch.IndexManagement;
 using Elastic.Clients.Elasticsearch.Core.Bulk;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using Algorand.Algod.Model;
 
@@ -27,7 +26,6 @@ namespace AVMTradeReporter.Repository
         private readonly decimal _trustedPriceBandFactor;
         private readonly IHubContext<BiatecScanHub>? _hubContext;
         private readonly PoolDepthIndex? _poolDepths;
-        private readonly ConcurrentDictionary<(ulong, ulong, bool), long> _lastTickAt = new();
 
         internal static readonly (string code, TimeSpan span)[] Intervals = new[]
         {
@@ -55,7 +53,7 @@ namespace AVMTradeReporter.Repository
             _hubContext = hubContext;
             if (poolRepository != null && config.OhlcMinPoolDepthFraction > 0)
             {
-                _poolDepths = new PoolDepthIndex(poolRepository, config.OhlcMinPoolDepthFraction, _trustedAssetIds, GetTrustedAnchorPriceAsync);
+                _poolDepths = new PoolDepthIndex(poolRepository, config.OhlcMinPoolDepthFraction, _trustedAssetIds, _usdReferenceAssetId, GetTrustedAnchorPriceAsync);
             }
             CreateTemplateAsync().Wait();
         }
@@ -335,13 +333,6 @@ namespace AVMTradeReporter.Repository
                 .ToList();
         }
 
-        /// <summary>
-        /// False for a tick older than the last one of its series: an open chart takes every tick as the current close, while the
-        /// stored candle goes by the time of the trade (see UpdateScript).
-        /// </summary>
-        internal bool IsNewestTick(OhlcTickDto tick) =>
-            _lastTickAt.AddOrUpdate((tick.AssetIdA, tick.AssetIdB, tick.InUSDValuation), tick.Timestamp, (_, last) => Math.Max(last, tick.Timestamp)) == tick.Timestamp;
-
         private async Task PublishTicksAsync(IEnumerable<BucketSpec> buckets, Trade trade, CancellationToken cancellationToken)
         {
             if (_hubContext == null || !trade.Timestamp.HasValue) return;
@@ -349,7 +340,6 @@ namespace AVMTradeReporter.Repository
             {
                 foreach (var tick in GetTicks(buckets, trade.Timestamp.Value))
                 {
-                    if (!IsNewestTick(tick)) continue;
                     var group = BiatecScanHub.OhlcGroupName(tick.AssetIdA, tick.AssetIdB);
                     await _hubContext.Clients.Group(group).SendAsync(BiatecScanHub.Subscriptions.OHLC, tick, cancellationToken);
                 }

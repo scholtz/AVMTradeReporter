@@ -40,6 +40,12 @@ namespace AVMTradeReporter.Services
     public class OhlcUsdRepairService : IOhlcUsdRepairService
     {
         internal const string RepairVersion = "2026-08-13-all-intervals";
+        /// <summary>
+        /// Candles that start later were written by the fixed ingestion and are never rebuilt, also when the marker gets lost: the
+        /// pair candles hold prints the live path keeps out of the USD series (issue #64: small direct USDC pools).
+        /// </summary>
+        internal static readonly DateTimeOffset RepairBefore = new(2026, 8, 14, 0, 0, 0, TimeSpan.Zero);
+
         private const string MarkerKeyBase = "maintenance:ohlc-usd-repair:";
         private const int BulkChunkSize = 1000;
         private const int SearchPageSize = 5000;
@@ -87,8 +93,7 @@ namespace AVMTradeReporter.Services
 
             if (_redisDatabase == null)
             {
-                // Without the marker this would run on EVERY start and rebuild the USD candles from the pair candles, which
-                // hold prints the live path keeps out of the USD series (issue #64: small direct USDC pools).
+                // without the marker this would run on EVERY start
                 _logger.LogInformation("OHLC USD repair skipped: Redis, which holds its run-once marker, is not configured");
                 return -1;
             }
@@ -136,6 +141,7 @@ namespace AVMTradeReporter.Services
                     var buckets = new SortedSet<long>(direct.Keys);
                     buckets.UnionWith(viaAlgo.Keys);
                     buckets.UnionWith(existing);
+                    buckets.RemoveWhere(b => b >= RepairBefore.ToUnixTimeSeconds());
                     var algoUsdCloseByBucket = ForwardFillCloses(algoRateCandles, buckets);
 
                     foreach (var bucket in buckets)

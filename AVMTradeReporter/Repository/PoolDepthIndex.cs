@@ -38,7 +38,7 @@ namespace AVMTradeReporter.Repository
         /// </summary>
         internal const int MinPoolsOfYardstickProgram = 10;
 
-        /// <summary>How far the cached prices of two trusted assets may be from the price of a pool between them (+-50 %).</summary>
+        /// <summary>How far the cached price of a trusted asset may be from its own main market to value yardsticks with (+-50 %).</summary>
         private const double MaxAnchorDisagreement = 1.5;
 
         internal static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
@@ -46,15 +46,17 @@ namespace AVMTradeReporter.Repository
         private readonly IPoolRepository _pools;
         private readonly double _minFraction;
         private readonly IReadOnlySet<ulong> _trustedAssetIds;
+        private readonly ulong _usdReferenceAssetId;
         private readonly Func<ulong, Task<decimal?>> _anchorPrice;
         private readonly SemaphoreSlim _buildLock = new(1, 1);
         private volatile Snapshot? _snapshot;
 
-        public PoolDepthIndex(IPoolRepository pools, decimal minFraction, IReadOnlySet<ulong> trustedAssetIds, Func<ulong, Task<decimal?>> anchorPrice)
+        public PoolDepthIndex(IPoolRepository pools, decimal minFraction, IReadOnlySet<ulong> trustedAssetIds, ulong usdReferenceAssetId, Func<ulong, Task<decimal?>> anchorPrice)
         {
             _pools = pools;
             _minFraction = (double)minFraction;
             _trustedAssetIds = trustedAssetIds;
+            _usdReferenceAssetId = usdReferenceAssetId;
             _anchorPrice = anchorPrice;
         }
 
@@ -161,23 +163,45 @@ namespace AVMTradeReporter.Repository
             var pools = _pools.GetAllPoolAddresses().Select(_pools.GetCachedPool).OfType<Pool>().ToList();
             var genuine = pools.Where(p => !string.IsNullOrEmpty(p.ApprovalProgramHash)).GroupBy(p => p.ApprovalProgramHash)
                 .Where(g => g.Count() >= MinPoolsOfYardstickProgram).Select(g => g.Key).ToHashSet();
+            var measured = new List<((ulong A, ulong B) Pair, Depth Smaller)>();
             foreach (var pool in pools)
             {
                 // a price wall is an order, not a market
                 if (pool.HasZeroWidthPriceRange || !genuine.Contains(pool.ApprovalProgramHash) || PairOf(pool) is not { } pair) continue;
                 if (!TryMeasure(WithReserves(pool, null, default), out var smaller, out _)) continue;
+                measured.Add((pair, smaller));
+            }
 
-                var knowsA = prices.TryGetValue(pair.A, out var priceA);
-                var knowsB = prices.TryGetValue(pair.B, out var priceB);
-                // two anchors whose prices contradict the pool: one of them is wrong, and it would inflate the yardstick
-                var contradicts = knowsA && knowsB && smaller.InA > 0
-                    && smaller.InB * priceB / (smaller.InA * priceA) is var ratio && (ratio > MaxAnchorDisagreement || ratio < 1 / MaxAnchorDisagreement);
-                if (knowsB && !contradicts) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
-                if (knowsA && !contradicts) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
+            var wrong = MispricedAnchors(prices, measured);
+            foreach (var (pair, smaller) in measured)
+            {
+                if (prices.TryGetValue(pair.B, out var priceB) && !wrong.Contains(pair.B)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
+                if (prices.TryGetValue(pair.A, out var priceA) && !wrong.Contains(pair.A)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
                 var rank = PairRank(pair, smaller);
                 if (rank > 0 && (!byPair.TryGetValue(pair, out var biggest) || rank > PairRank(pair, biggest))) byPair[pair] = smaller;
             }
             return new Snapshot(DateTimeOffset.UtcNow, prices, byAsset, byPair);
+        }
+
+        /// <summary>
+        /// The trusted assets whose cached price is far from the price of their biggest pool with ALGO or the USD reference. One
+        /// priced too high would make each of its pools the yardstick of the other asset, and stop the candles of the real pools.
+        /// </summary>
+        private HashSet<ulong> MispricedAnchors(Dictionary<ulong, double> prices, List<((ulong A, ulong B) Pair, Depth Smaller)> measured)
+        {
+            bool IsCore(ulong id) => id == 0UL || id == _usdReferenceAssetId;
+
+            var main = new Dictionary<ulong, (double Usd, double Amount)>();
+            foreach (var (pair, smaller) in measured)
+            {
+                if (IsCore(pair.A) == IsCore(pair.B)) continue;
+                var (anchor, core, amount, inCore) = IsCore(pair.A) ? (pair.B, pair.A, smaller.InB, smaller.InA) : (pair.A, pair.B, smaller.InA, smaller.InB);
+                if (!prices.ContainsKey(anchor) || !prices.TryGetValue(core, out var corePrice) || amount <= 0) continue;
+                var usd = inCore * corePrice;
+                if (usd > 0 && (!main.TryGetValue(anchor, out var biggest) || usd > biggest.Usd)) main[anchor] = (usd, amount);
+            }
+            return main.Where(m => prices[m.Key] * m.Value.Amount / m.Value.Usd is > MaxAnchorDisagreement or < 1 / MaxAnchorDisagreement)
+                .Select(m => m.Key).ToHashSet();
         }
 
         private static void RaiseTo(Dictionary<ulong, double> target, ulong key, double value)
