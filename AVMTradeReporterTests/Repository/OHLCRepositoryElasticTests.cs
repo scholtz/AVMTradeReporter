@@ -59,6 +59,19 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
+        public async Task TradesWrittenAtTheSameTime_AreAllCounted()
+        {
+            var client = Client();
+            var repo = new OHLCRepository(client, NullLogger<OHLCRepository>.Instance);
+            var asset = (ulong)Random.Shared.Next(1, 30_000_000);
+
+            await Parallel.ForEachAsync(Enumerable.Range(0, 160), new ParallelOptions { MaxDegreeOfParallelism = 16 },
+                async (i, token) => await repo.UpdateFromTradeAsync(At(asset, i % 60, 100), token));
+
+            Assert.That((await CandleAsync(client, asset)).Trades, Is.EqualTo(160));
+        }
+
+        [Test]
         public async Task TradesOfOneBlock_KeepTheOrderOfTheBlock()
         {
             var client = Client();
