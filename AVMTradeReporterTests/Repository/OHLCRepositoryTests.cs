@@ -20,6 +20,19 @@ namespace AVMTradeReporterTests.Repository
         private OHLCRepository _repo = new(null!, null!);
 
         [Test]
+        public void LateTickOfASeries_IsNotPublished()
+        {
+            static AVMTradeReporter.Model.DTO.OHLC.OhlcTickDto Tick(ulong a, bool usd, long at) => new() { AssetIdA = a, AssetIdB = UsdcAssetId, InUSDValuation = usd, Timestamp = at };
+
+            Assert.That(_repo.IsNewestTick(Tick(1, true, 100)), Is.True);
+            Assert.That(_repo.IsNewestTick(Tick(1, true, 100)), Is.True, "trades of one block share a timestamp");
+            Assert.That(_repo.IsNewestTick(Tick(1, true, 97)), Is.False);
+            Assert.That(_repo.IsNewestTick(Tick(1, false, 97)), Is.True, "another series");
+            Assert.That(_repo.IsNewestTick(Tick(2, true, 97)), Is.True, "another asset");
+            Assert.That(_repo.IsNewestTick(Tick(1, true, 101)), Is.True);
+        }
+
+        [Test]
         public async Task GetIntervalBuckets_BasicTrade_GeneratesAllBuckets()
         {
             // Sell 100 of asset 1 for 250 USDC (decimals 0 without an asset repository).
