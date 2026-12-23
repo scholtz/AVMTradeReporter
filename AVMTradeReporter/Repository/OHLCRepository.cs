@@ -25,6 +25,7 @@ namespace AVMTradeReporter.Repository
         private readonly HashSet<ulong> _trustedAssetIds;
         private readonly decimal _trustedPriceBandFactor;
         private readonly IHubContext<BiatecScanHub>? _hubContext;
+        private readonly PoolDepthIndex? _poolDepths;
 
         internal static readonly (string code, TimeSpan span)[] Intervals = new[]
         {
@@ -38,7 +39,7 @@ namespace AVMTradeReporter.Repository
             ("1M", TimeSpan.FromDays(31))
         };
 
-        public OHLCRepository(ElasticsearchClient client, ILogger<OHLCRepository> logger, IAssetRepository? assetRepository = null, IOptions<AppConfiguration>? appConfig = null, IHubContext<BiatecScanHub>? hubContext = null)
+        public OHLCRepository(ElasticsearchClient client, ILogger<OHLCRepository> logger, IAssetRepository? assetRepository = null, IOptions<AppConfiguration>? appConfig = null, IHubContext<BiatecScanHub>? hubContext = null, IPoolRepository? poolRepository = null)
         {
             _elasticClient = client;
             _logger = logger;
@@ -50,6 +51,10 @@ namespace AVMTradeReporter.Repository
             _trustedAssetIds = new HashSet<ulong>(config.TrustedReferenceAssetIds) { 0UL, config.UsdReferenceAssetId };
             _trustedPriceBandFactor = config.OhlcTrustedPriceBandFactor;
             _hubContext = hubContext;
+            if (poolRepository != null && config.OhlcMinPoolDepthFraction > 0)
+            {
+                _poolDepths = new PoolDepthIndex(poolRepository, config.OhlcMinPoolDepthFraction, _trustedAssetIds, GetTrustedAnchorPriceAsync);
+            }
             CreateTemplateAsync().Wait();
         }
 
@@ -220,12 +225,26 @@ namespace AVMTradeReporter.Repository
                 && IsOutsideTrustedBand(price, anchorPriceA.Value / anchorPriceB.Value);
             if (pairRateOffMarket && usdPriceBase == null && usdPriceQuote == null) return result;
 
+            // Dust pools: swaps of a few cents in a near-empty pool print prices 3-20 % off the market, inside the band above.
+            // A pool too small against the biggest one of the asset (USD series) or of the pair (pair series) writes no candle.
+            var writePairSeries = true;
+            if (_poolDepths != null)
+            {
+                var gate = await _poolDepths.CheckAsync(trade.PoolAddress, aId, bId);
+                if (!gate.UsdA) usdPriceBase = null;
+                if (!gate.UsdB) usdPriceQuote = null;
+                writePairSeries = gate.Pair;
+            }
+
             var ts = trade.Timestamp.Value.ToUniversalTime();
             foreach (var (code, span) in Intervals)
             {
                 var bucketStart = GetBucketStart(ts, span);
-                var docIdAsset = $"{aId}-{bId}-{code}-asset-{bucketStart:yyyyMMddHHmmss}";
-                result.Add(new BucketSpec(code, bucketStart, docIdAsset, false, price, adjustedVolBase, adjustedVolQuote, aId, bId));
+                if (writePairSeries)
+                {
+                    var docIdAsset = $"{aId}-{bId}-{code}-asset-{bucketStart:yyyyMMddHHmmss}";
+                    result.Add(new BucketSpec(code, bucketStart, docIdAsset, false, price, adjustedVolBase, adjustedVolQuote, aId, bId));
+                }
 
                 // The USD reference asset itself is included (docId "{usd}-{usd}-...-usd-...")
                 // so its own USD price chart (e.g. USDC/USD) has data.
@@ -260,6 +279,9 @@ namespace AVMTradeReporter.Repository
             if (!_trustedAssetIds.Contains(assetId)) return null;
             return asset?.PriceUSD > 0 ? asset.PriceUSD : null;
         }
+
+        private async Task<decimal?> GetTrustedAnchorPriceAsync(ulong assetId) =>
+            GetTrustedAnchorPrice(assetId, _assetRepository == null ? null : await _assetRepository.GetAssetAsync(assetId));
 
         /// <summary>
         /// The band-guard reference price for an asset's own candles: its cached PriceUSD when

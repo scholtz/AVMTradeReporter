@@ -201,6 +201,27 @@ untrusted-with-established-price + still-unpriced bootstrap cases),
 never-priced asset for the bootstrap case it was actually testing, added a
 dedicated established-price-gets-guarded-too test).
 
+## Stripy candles: check the trade amounts and the anchor price before blaming small pools
+
+2026-12-23 (issue #64), 85 % of ALGO's 4h candles and 74 % of FOLKS' had wicks over 5 %. Three causes, all inside
+the +-50 % outlier band, all to be kept fixed:
+
+- **A fixed-output swap returns change.** Its first inner transaction pays the unspent deposit back. The input is
+  `SwapDeposit.Net(deposit, refund)`; `a ?? 0 - b ?? 0` parses as `a ?? (0 - b ?? 0)` and drops the refund. The print
+  was off by the trader's slippage setting (11 %), in the asset's *biggest* pool.
+- **Stable swap pools are priced from `StableA/StableB`**, not `A/B`. Every event must move both
+  (`PoolReserveUpdater.SetReserves`); the chain refresh runs only every 24 h. A stale mALGO/ALGO pool overpriced mALGO
+  by 27 %, and as a trusted anchor mALGO passed that on to ALGO.
+- **Dust pools.** `PoolDepthIndex`: a trade in a pool under `AppConfiguration.OhlcMinPoolDepthFraction` (1 %) of the
+  biggest pool writes no candle, price and volume. Measured per series: USD series = USD value of the trusted counter
+  side against the asset's biggest such pool (FOLKS/ALGO prices FOLKS but not ALGO); pair series = `sqrt(realA * realB)`
+  against the pair's biggest pool. What cannot be measured passes.
+
+How it was found: rebuild the candles from `api/trade` with the counter asset's own market price. Where the rebuilt
+candle has the stored wick, the trade amounts are wrong (compare with the reserves `a`/`b` of the trade); where it has
+not, the cached anchor price was wrong. Tests: `FixedOutputSwapRefundTests`, `StableSwapReservesFollowEventsTests`,
+`OHLCRepositoryPoolDepthTests`.
+
 ## OHLC history: a chart asks for a number of bars (`countback`), not a time window
 
 `GET /api/OHLC/history` takes the UDF parameter `countback`: the newest N bars that start
