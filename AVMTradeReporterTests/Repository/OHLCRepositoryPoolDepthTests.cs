@@ -175,12 +175,35 @@ namespace AVMTradeReporterTests.Repository
         public async Task WhatCannotBeMeasured_Passes()
         {
             await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
-            await AddPoolAsync("NODECIMALS", Algo, 1, Usdc, 1, p => p.AssetBDecimals = null);
             // a tick pool whose boxes could not be read
             await AddPoolAsync("NORESERVES", Algo, 0, Usdc, 0, p => p.AMMType = AMMType.TickBasedCLAMM);
 
-            Assert.That(await OffMarketAlgoAsync("NODECIMALS"), Is.Not.Empty);
             Assert.That(await OffMarketAlgoAsync("NORESERVES"), Is.Not.Empty);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task PoolStoredWithoutDecimals_IsMeasuredWithThoseOfItsAssets(bool reversed)
+        {
+            // a new pool is cached before its decimals are resolved
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            var (first, second) = reversed ? (Usdc, Algo) : (Algo, Usdc);
+            await AddPoolAsync("DUST", first, 1, second, 1, p => p.AssetADecimals = p.AssetBDecimals = null);
+            await AddPoolAsync("DEEP", first, 90_000, second, 90_000, p => p.AssetADecimals = p.AssetBDecimals = null);
+
+            Assert.That(await OffMarketAlgoAsync("DUST"), Is.Empty);
+            Assert.That(await OffMarketAlgoAsync("DEEP"), Is.Not.Empty);
+        }
+
+        [Test]
+        public async Task ReplayedTradeThatEmptiedOneSideOfAConcentratedPool_IsJudgedByItsReserves()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("DRAINED", Algo, 0, Usdc, 0, Biatec(0.001m, 0.001m, 0.09m, 0.12m));
+
+            var buckets = await BucketsAsync("DRAINED", Usdc, 100_000, Algo, 1_000_000, reserveA: 1_000_000_000_000_000, reserveB: 0);
+
+            Assert.That(buckets.Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
         }
 
         [Test]

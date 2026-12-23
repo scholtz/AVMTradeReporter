@@ -49,7 +49,12 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>Which series of the pair <paramref name="aId"/> &lt; <paramref name="bId"/> a trade in the pool may write.</summary>
-        public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId)
+        /// <param name="trade">The trade.</param>
+        /// <param name="aId">Lower asset id of the pair.</param>
+        /// <param name="bId">Higher asset id of the pair.</param>
+        /// <param name="decimalsA">Decimals of A, for a pool stored without them: a new pool is cached before they are resolved.</param>
+        /// <param name="decimalsB">Decimals of B.</param>
+        public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId, ulong? decimalsA, ulong? decimalsB)
         {
             var snapshot = await GetSnapshotAsync();
             Depth depth;
@@ -64,7 +69,7 @@ namespace AVMTradeReporter.Repository
             {
                 if (ScamRatingPolicy.ShouldZeroBalances(pool.ScamRating)) return Gate.Closed;
                 // the trade's assets are not the pool's, or its size cannot be told: nothing to judge by
-                if (PairOf(pool) != (aId, bId) || !TryMeasure(AtTradeTime(pool, trade), out _, out depth)) return Gate.Open;
+                if (PairOf(pool) != (aId, bId) || !TryMeasure(AtTradeTime(pool, trade, pool.AssetIdA == aId ? (decimalsA, decimalsB) : (decimalsB, decimalsA)), out _, out depth)) return Gate.Open;
             }
 
             return new Gate(
@@ -155,23 +160,31 @@ namespace AVMTradeReporter.Repository
         /// <summary>
         /// The pool with the reserves the trade left behind. After an outage hours of old trades are replayed against pools
         /// already refreshed from the chain: a pool drained since was no dust pool then, and a candle not written now never is.
-        /// Tick pools do not report reserves; they are taken as they are.
+        /// Where the trade does not report them (always 0 / 0 for tick pools) the pool's present ones stand in. A lone 0 is a real
+        /// state only of a concentrated pool, swapped to the bound of its range.
         /// </summary>
-        private static Pool AtTradeTime(Pool pool, Trade trade)
+        private static Pool AtTradeTime(Pool pool, Trade trade, (ulong? First, ulong? Second) decimals)
         {
-            if (trade.A == 0 || trade.B == 0 || pool.AMMType == AMMType.TickBasedCLAMM) return pool;
+            var reported = pool.AMMType switch
+            {
+                AMMType.TickBasedCLAMM => false,
+                AMMType.ConcentratedLiquidityAMM => trade.A > 0 || trade.B > 0,
+                _ => trade.A > 0 && trade.B > 0,
+            };
+            if (!reported && pool.AssetADecimals.HasValue && pool.AssetBDecimals.HasValue) return pool;
             return new Pool
             {
                 AssetIdA = pool.AssetIdA,
                 AssetIdB = pool.AssetIdB,
-                AssetADecimals = pool.AssetADecimals,
-                AssetBDecimals = pool.AssetBDecimals,
+                AssetADecimals = pool.AssetADecimals ?? decimals.First,
+                AssetBDecimals = pool.AssetBDecimals ?? decimals.Second,
                 Protocol = pool.Protocol,
                 AMMType = pool.AMMType,
-                A = trade.A,
-                B = trade.B,
-                StableA = trade.A,
-                StableB = trade.B,
+                A = reported ? trade.A : pool.A,
+                B = reported ? trade.B : pool.B,
+                StableA = reported ? trade.A : pool.StableA,
+                StableB = reported ? trade.B : pool.StableB,
+                CurrentPrice = pool.CurrentPrice,
                 Amplifier = pool.Amplifier,
                 WeightA = pool.WeightA,
                 WeightB = pool.WeightB,
