@@ -420,6 +420,8 @@ namespace AVMTradeReporter.Repository
                 {
                     Id = b.DocId,
                     Index = "ohlc",
+                    // batches are written side by side: without it the loser of two updates of one candle is dropped
+                    RetryOnConflict = 10,
                     Script = new Script
                     {
                         Source = UpdateScript,
