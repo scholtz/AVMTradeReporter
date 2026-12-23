@@ -353,7 +353,17 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
-        public async Task TickPoolCachedWithoutDecimals_IsMeasuredAtItsRealPrice()
+        public async Task BiggestPoolWhoseRangesAreBeingReloaded_StaysTheYardstick()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000, p => { TickPool(0.1m)(p); p.LiquidityRanges = null; });
+            await AddPoolAsync("DUST", Algo, 100, Usdc, 10);
+
+            Assert.That(await OffMarketAlgoAsync("DUST"), Is.Empty);
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task TickPoolCachedWithoutDecimals_IsMeasuredAtItsRealPrice(bool resolvedLater)
         {
             const ulong eight = 5_000_000_000UL;
             await SetAssetAsync(eight, 0m);
@@ -361,11 +371,14 @@ namespace AVMTradeReporterTests.Repository
             asset!.Params.Decimals = 8;
             await _assets.SetAssetAsync(asset);
             await AddPoolAsync("BIG", Folks, 10_000, eight, 0, p => { p.AssetBDecimals = 8; p.B = 1_000_000_000_000; });
-            // 0.02 % of BIG; its price was computed with both decimals taken as 0: 100x too high
+            // 0.02 % of BIG; its price was computed with both decimals taken as 0 and is 100x too high (really 1)
             await AddPoolAsync("DUST", Folks, 2, eight, 0, p =>
             {
                 TickPool(100m)(p);
-                p.AssetADecimals = p.AssetBDecimals = null;
+                p.SqrtPriceX64 = 1_844_674_407_370_955_161; // 2^64 / 10, inverted by origin 0: 100 in base units
+                p.TickOrigin = 0;
+                p.AssetBDecimals = 8;
+                if (!resolvedLater) p.AssetADecimals = p.AssetBDecimals = null;
                 p.B = 200_000_000;
             });
 

@@ -77,7 +77,7 @@ namespace AVMTradeReporter.Repository
             // refreshed from the chain, and a candle not written now never is: a pool drained since was no dust then, and the
             // early trades of a pool that has grown into the biggest one must not be measured against its present size.
             var decimals = pool.AssetIdA == aId ? (decimalsA, decimalsB) : (decimalsB, decimalsA);
-            Gate? today = TryMeasure(WithReserves(pool, null, decimals), out _, out var depthToday) ? Judge(depthToday) : null;
+            Gate? today = !ReservesMayBeMissing(pool) && TryMeasure(WithReserves(pool, null, decimals), out _, out var depthToday) ? Judge(depthToday) : null;
             Gate? then = ReportsReserves(pool, trade) && TryMeasure(WithReserves(pool, trade, decimals), out _, out var depthThen) ? Judge(depthThen) : null;
             if (today is not { } a) return then ?? Gate.Open; // no size known at all: nothing to judge by
             if (then is not { } b) return a;
@@ -185,6 +185,13 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
+        /// A tick pool without liquidity ranges: its boxes were not read yet, or a liquidity event outdated them. In the first case
+        /// it holds just the sum of its swaps, so it must not be judged by it. As a yardstick it stays: too small does no harm,
+        /// while skipping the biggest pool for the time of a reload would let dust in.
+        /// </summary>
+        private static bool ReservesMayBeMissing(Pool pool) => pool.AMMType == AMMType.TickBasedCLAMM && pool.LiquidityRanges == null;
+
+        /// <summary>
         /// Whether the trade carries the reserves it left behind. Tick pools never do; a lone 0 is a real state only of a
         /// concentrated pool, swapped to the bound of its range.
         /// </summary>
@@ -214,7 +221,7 @@ namespace AVMTradeReporter.Repository
                 StableA = trade?.A ?? pool.StableA,
                 StableB = trade?.B ?? pool.StableB,
                 LiquidityRanges = pool.LiquidityRanges,
-                CurrentPrice = PriceWithDecimals(pool, decimals),
+                CurrentPrice = TickPrice(pool, pool.AssetADecimals ?? decimals.First, pool.AssetBDecimals ?? decimals.Second),
                 Amplifier = pool.Amplifier,
                 WeightA = pool.WeightA,
                 WeightB = pool.WeightB,
@@ -223,26 +230,32 @@ namespace AVMTradeReporter.Repository
             };
         }
 
-        /// <summary>The price of a tick pool cached before its decimals were known was computed as if they were 0.</summary>
-        private static decimal? PriceWithDecimals(Pool pool, (ulong? First, ulong? Second) decimals)
+        /// <summary>
+        /// The price of a tick pool, read from its square root with the decimals known now: <see cref="Pool.CurrentPrice"/> was
+        /// computed as if they were 0 when the pool was cached before they were resolved, and stays so until its next swap.
+        /// </summary>
+        private static decimal? TickPrice(Pool pool, ulong? decimalsFirst, ulong? decimalsSecond)
         {
-            if (pool.CurrentPrice is not { } price) return null;
-            var exponent = (pool.AssetADecimals.HasValue ? 0 : (int)(decimals.First ?? 0)) - (pool.AssetBDecimals.HasValue ? 0 : (int)(decimals.Second ?? 0));
-            if (exponent == 0) return price;
-            var scaled = (double)price * Math.Pow(10, exponent);
-            return scaled < (double)decimal.MaxValue ? (decimal)scaled : null; // null: not measurable
+            if (pool.SqrtPriceX64 is not (> 0 and var sqrtPrice)) return pool.CurrentPrice;
+            try
+            {
+                return TickMath.SqrtPriceX64ToPrice(sqrtPrice, decimalsFirst ?? 0, decimalsSecond ?? 0, pool.EffectiveTickOrigin);
+            }
+            catch (OverflowException)
+            {
+                return null; // beyond decimal: not measurable
+            }
         }
 
         /// <summary>
         /// Values both sides of the pool at its own price. False when that is not possible: unresolved decimals, or reserves that
-        /// are not known (a tick pool whose boxes could not be read starts at 0 / 0 and then only sums up its swaps).
+        /// are not known. See <see cref="ReservesMayBeMissing"/> for tick pools.
         /// </summary>
         private static bool TryMeasure(Pool pool, out Depth smaller, out Depth larger)
         {
             smaller = larger = default;
             // Biatec keeps its amounts in a fixed scale; elsewhere amounts without decimals are off by powers of ten
             if (pool.Protocol != DEXProtocol.Biatec && (!pool.AssetADecimals.HasValue || !pool.AssetBDecimals.HasValue)) return false;
-            if (pool.AMMType == AMMType.TickBasedCLAMM && pool.LiquidityRanges == null) return false;
             var first = (double)pool.RealAmountA;
             var second = (double)pool.RealAmountB;
             if (first <= 0 && second <= 0) return false;

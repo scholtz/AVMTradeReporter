@@ -238,9 +238,14 @@ namespace AVMTradeReporter.Repository
                                 // The size of its pool decides whether a trade writes candles, so the trades of a pool that is
                                 // just being created wait for it - they alone: a late trade would overwrite a newer close.
                                 var ofNewPools = new List<Trade>();
+                                var newPools = new HashSet<string>();
                                 foreach (var trade in newlyCreatedTrades)
                                 {
-                                    if (_poolRepository.GetCachedPool(trade.PoolAddress) == null) ofNewPools.Add(trade);
+                                    if (newPools.Contains(trade.PoolAddress) || _poolRepository.GetCachedPool(trade.PoolAddress) == null)
+                                    {
+                                        newPools.Add(trade.PoolAddress); // its later trades stay behind its first
+                                        ofNewPools.Add(trade);
+                                    }
                                     else await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
                                 foreach (var trade in ofNewPools)
