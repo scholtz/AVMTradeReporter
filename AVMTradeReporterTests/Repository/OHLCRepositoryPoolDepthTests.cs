@@ -207,6 +207,24 @@ namespace AVMTradeReporterTests.Repository
         }
 
         [Test]
+        public async Task ReplayedDustTradeOfAPoolEmptiedSince_WritesNoCandle()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("EMPTIED", Algo, 0, Usdc, 0);
+
+            Assert.That(await BucketsAsync("EMPTIED", Algo, 100_000, Usdc, 11_200, reserveA: 1_000_000, reserveB: 100_000), Is.Empty);
+        }
+
+        [Test]
+        public async Task UnclaimedProtocolFees_AreNoDepth()
+        {
+            await AddPoolAsync("BIG", Algo, 50_000, Usdc, 5_000);
+            await AddPoolAsync("FEES", Algo, 1, Usdc, 0.1m, p => { p.AF = 600_000_000; p.BF = 60_000_000; });
+
+            Assert.That(await OffMarketAlgoAsync("FEES"), Is.Empty);
+        }
+
+        [Test]
         public async Task ReplayedEarlyTradeOfAPoolThatGrew_WritesItsCandles()
         {
             await AddPoolAsync("GREW", Algo, 1_000_000, Usdc, 100_000);

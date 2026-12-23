@@ -243,10 +243,14 @@ namespace AVMTradeReporter.Repository
                                     if (_poolRepository.GetCachedPool(trade.PoolAddress) == null) ofNewPools.Add(trade);
                                     else await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
-                                if (ofNewPools.Count == 0) return;
-                                await poolUpdates.ContinueWith(_ => { }, TaskScheduler.Default); // done, failed or not
                                 foreach (var trade in ofNewPools)
                                 {
+                                    // no longer than needed: the next batch writes this pool's candles as soon as it is cached
+                                    while (_poolRepository.GetCachedPool(trade.PoolAddress) == null && !poolUpdates.IsCompleted)
+                                    {
+                                        await Task.WhenAny(poolUpdates, Task.Delay(20, cancellationToken));
+                                        cancellationToken.ThrowIfCancellationRequested();
+                                    }
                                     await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
                             }, cancellationToken);

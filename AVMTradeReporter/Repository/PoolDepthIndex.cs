@@ -77,14 +77,11 @@ namespace AVMTradeReporter.Repository
             // refreshed from the chain, and a candle not written now never is: a pool drained since was no dust then, and the
             // early trades of a pool that has grown into the biggest one must not be measured against its present size.
             var decimals = pool.AssetIdA == aId ? (decimalsA, decimalsB) : (decimalsB, decimalsA);
-            if (!TryMeasure(WithReserves(pool, null, decimals), out _, out var today)) return Gate.Open;
-            var gate = Judge(today);
-            if (ReportsReserves(pool, trade) && TryMeasure(WithReserves(pool, trade, decimals), out _, out var then))
-            {
-                var past = Judge(then);
-                gate = new Gate(gate.UsdA || past.UsdA, gate.UsdB || past.UsdB, gate.Pair || past.Pair);
-            }
-            return gate;
+            Gate? today = TryMeasure(WithReserves(pool, null, decimals), out _, out var depthToday) ? Judge(depthToday) : null;
+            Gate? then = ReportsReserves(pool, trade) && TryMeasure(WithReserves(pool, trade, decimals), out _, out var depthThen) ? Judge(depthThen) : null;
+            if (today is not { } a) return then ?? Gate.Open; // no size known at all: nothing to judge by
+            if (then is not { } b) return a;
+            return new Gate(a.UsdA || b.UsdA, a.UsdB || b.UsdB, a.Pair || b.Pair);
 
             Gate Judge(Depth depth) => new(
                 UsdA: IsUsdDeepEnough(snapshot, aId, anchors.B, depth.InB),
@@ -165,7 +162,7 @@ namespace AVMTradeReporter.Repository
             {
                 // a price wall is an order, not a market
                 if (pool.HasZeroWidthPriceRange || !genuine.Contains(pool.ApprovalProgramHash) || PairOf(pool) is not { } pair) continue;
-                if (!TryMeasure(pool, out var smaller, out _)) continue;
+                if (!TryMeasure(WithReserves(pool, null, default), out var smaller, out _)) continue;
 
                 if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
                 if (prices.TryGetValue(pair.A, out var priceA)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
@@ -198,10 +195,12 @@ namespace AVMTradeReporter.Repository
             _ => trade.A > 0 && trade.B > 0,
         };
 
-        /// <summary>The pool with the reserves of the trade (null: its own), and with the given decimals where it has none.</summary>
+        /// <summary>
+        /// The pool with the reserves of the trade (null: its own), and with the given decimals where it has none. Without the
+        /// unclaimed protocol fees (AF, BF), which the real amounts include: nobody can trade against them.
+        /// </summary>
         private static Pool WithReserves(Pool pool, Trade? trade, (ulong? First, ulong? Second) decimals)
         {
-            if (trade == null && pool.AssetADecimals.HasValue && pool.AssetBDecimals.HasValue) return pool;
             return new Pool
             {
                 AssetIdA = pool.AssetIdA,
