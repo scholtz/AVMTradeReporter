@@ -85,7 +85,15 @@ namespace AVMTradeReporter.Services
                 return -1;
             }
 
-            if (_redisDatabase != null && await _redisDatabase.KeyExistsAsync(MarkerKey))
+            if (_redisDatabase == null)
+            {
+                // Without the marker this would run on EVERY start and rebuild the USD candles from the pair candles, which
+                // hold prints the live path keeps out of the USD series (issue #64: small direct USDC pools).
+                _logger.LogInformation("OHLC USD repair skipped: Redis, which holds its run-once marker, is not configured");
+                return -1;
+            }
+
+            if (await _redisDatabase.KeyExistsAsync(MarkerKey))
             {
                 _logger.LogInformation("OHLC USD repair {version} already completed in this environment, skipping", RepairVersion);
                 return -1;

@@ -213,9 +213,13 @@ the +-50 % outlier band, all to be kept fixed:
   (`PoolReserveUpdater.SetReserves`); the chain refresh runs only every 24 h. A stale mALGO/ALGO pool overpriced mALGO
   by 27 %, and as a trusted anchor mALGO passed that on to ALGO.
 - **Dust pools.** `PoolDepthIndex`: a trade in a pool under `AppConfiguration.OhlcMinPoolDepthFraction` (1 %) of the
-  biggest pool writes no candle, price and volume. Measured per series: USD series = USD value of the trusted counter
-  side against the asset's biggest such pool (FOLKS/ALGO prices FOLKS but not ALGO); pair series = `sqrt(realA * realB)`
-  against the pair's biggest pool. What cannot be measured passes.
+  biggest pool writes no candle, price and volume. Measured per series: the USD series against the asset's biggest pool
+  with a trusted asset (FOLKS/ALGO prices FOLKS but not ALGO), the pair series against the pair's biggest pool. The
+  pool of the trade counts with its larger side, the yardstick with its smaller one - a one-sided CLAMM order is neither
+  dust nor a market. Unmeasurable pools pass; a pool not in the cache yet passes only where no other pool exists.
+
+`OhlcUsdRepairService` rebuilds USD candles from pair candles, which know none of this, so it must never run without its
+run-once marker (it is skipped when Redis is off, as in Algorand production).
 
 How it was found: rebuild the candles from `api/trade` with the counter asset's own market price. Where the rebuilt
 candle has the stored wick, the trade amounts are wrong (compare with the reserves `a`/`b` of the trade); where it has

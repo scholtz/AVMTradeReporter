@@ -139,9 +139,73 @@ namespace AVMTradeReporterTests.Repository
         {
             await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
             await AddPoolAsync("NODECIMALS", Algo, 1, Usdc, 1, p => p.AssetBDecimals = null);
+            // a tick pool whose boxes could not be read
+            await AddPoolAsync("NORESERVES", Algo, 0, Usdc, 0, p => p.AMMType = AMMType.TickBasedCLAMM);
 
-            Assert.That(await OffMarketAlgoAsync("UNKNOWN"), Is.Not.Empty);
             Assert.That(await OffMarketAlgoAsync("NODECIMALS"), Is.Not.Empty);
+            Assert.That(await OffMarketAlgoAsync("NORESERVES"), Is.Not.Empty);
+        }
+
+        [Test]
+        public async Task PoolNotLoadedYet_WaitsWhereAnEstablishedPoolExists()
+        {
+            // the first trade of a new pool runs beside the pool's creation
+            Assert.That(await OffMarketAlgoAsync("NEW"), Is.Not.Empty, "no other pool: this is price discovery");
+
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            Assert.That(await OffMarketAlgoAsync("NEW"), Is.Empty);
+
+            // a new asset is discovered, ALGO is not repriced by it
+            var buckets = await BucketsAsync("NEW", Folks, 1_000_000, Algo, 24_000_000);
+            Assert.That(Usd(buckets, Folks), Is.True);
+            Assert.That(PairSeries(buckets), Is.True);
+            Assert.That(Usd(buckets, Algo), Is.False);
+        }
+
+        [Test]
+        public async Task ScamZeroedPool_WritesNoCandle()
+        {
+            await AddPoolAsync("SCAM", Algo, 0, Usdc, 0, p => p.ScamRating = 100);
+
+            Assert.That(await OffMarketAlgoAsync("SCAM"), Is.Empty);
+        }
+
+        private static Action<PoolModel> Biatec(decimal realA, decimal realB, decimal min, decimal max) => p =>
+        {
+            p.Protocol = DEXProtocol.Biatec;
+            p.AMMType = AMMType.ConcentratedLiquidityAMM;
+            p.PMin = min;
+            p.PMax = max;
+            p.A = (ulong)(realA * 1_000_000_000m);
+            p.B = (ulong)(realB * 1_000_000_000m);
+        };
+
+        private static Action<PoolModel> TickPool(decimal price) => p =>
+        {
+            p.Protocol = DEXProtocol.Pact;
+            p.AMMType = AMMType.TickBasedCLAMM;
+            p.CurrentPrice = price;
+        };
+
+        [Test]
+        public async Task DeepPoolAtTheEdgeOfItsRange_IsNoDustPool()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("EDGE", Algo, 0, Usdc, 0, Biatec(1_000_000, 5, 0.09m, 0.12m));
+
+            Assert.That((await OffMarketAlgoAsync("EDGE")).Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public async Task OneSidedPool_IsNoYardstick(bool tickBased)
+        {
+            await AddPoolAsync("REAL", Algo, 10_000, Usdc, 1_000);
+            // a million USDC waiting below the market
+            if (tickBased) await AddPoolAsync("ORDER", Algo, 0.01m, Usdc, 1_000_000, TickPool(0.05m));
+            else await AddPoolAsync("ORDER", Algo, 0, Usdc, 0, Biatec(0.01m, 1_000_000, 0.04m, 0.05m));
+
+            Assert.That((await OffMarketAlgoAsync("REAL")).Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
         }
 
         [Test]

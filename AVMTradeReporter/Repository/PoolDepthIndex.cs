@@ -1,5 +1,6 @@
 using AVMTradeReporter.Models.Data;
 using AVMTradeReporter.Models.Data.Enums;
+using AVMTradeReporter.Services.ScamRating;
 
 namespace AVMTradeReporter.Repository
 {
@@ -7,26 +8,33 @@ namespace AVMTradeReporter.Repository
     /// Decides whether a pool is big enough for its trades to write OHLC candles (issue #64,
     /// <see cref="Model.Configuration.AppConfiguration.OhlcMinPoolDepthFraction"/>).
     ///
-    /// A pool is measured by what cannot be faked: for the USD series of an asset, the USD value of the TRUSTED asset on the
-    /// other side of the pool; for the pair series, the geometric mean of both real reserves (no price needed, both pools hold
-    /// the same two assets). The biggest pools come from one scan of the pool cache per <see cref="MaxAge"/>, so a trade costs
-    /// dictionary lookups only - the indexer replays tens of thousands of trades when it catches up.
+    /// Both sides of a pool are valued at the pool's own price: in the TRUSTED asset of the other side (times its USD price)
+    /// for the USD series of an asset, in the pair's second asset for the pair series. In a full-range pool the two sides are
+    /// worth the same; a concentrated pool near the edge of its range, or a price wall, holds nearly everything on one side.
+    /// Hence the two readings:
+    /// - the pool of the trade counts with its LARGER side: a million ALGO waiting at the range edge is no dust pool;
+    /// - the yardstick ("the biggest pool") counts with its SMALLER side: a one-sided order must not silence the real market.
     ///
-    /// Whatever cannot be measured passes: an unknown pool, unresolved decimals, no bigger pool to compare with.
+    /// The yardsticks come from one scan of the pool cache per <see cref="MaxAge"/>, so a trade costs dictionary lookups only -
+    /// the indexer replays tens of thousands of trades when it catches up.
     /// </summary>
     internal sealed class PoolDepthIndex
     {
         internal readonly record struct Gate(bool UsdA, bool UsdB, bool Pair)
         {
             public static readonly Gate Open = new(true, true, true);
+            public static readonly Gate Closed = new(false, false, false);
         }
 
-        private sealed record Snapshot(DateTimeOffset BuiltAt, Dictionary<ulong, decimal> AnchorPrices, Dictionary<ulong, decimal> BiggestByAsset, Dictionary<(ulong, ulong), double> BiggestByPair);
+        /// <summary>The value of both sides of a pool (or of one of them), once in units of asset A, once in units of asset B.</summary>
+        private readonly record struct Depth(double InA, double InB);
+
+        private sealed record Snapshot(DateTimeOffset BuiltAt, Dictionary<ulong, double> AnchorPrices, Dictionary<ulong, double> BiggestByAsset, Dictionary<(ulong, ulong), double> BiggestByPair);
 
         internal static readonly TimeSpan MaxAge = TimeSpan.FromMinutes(1);
 
         private readonly IPoolRepository _pools;
-        private readonly decimal _minFraction;
+        private readonly double _minFraction;
         private readonly IReadOnlyCollection<ulong> _trustedAssetIds;
         private readonly Func<ulong, Task<decimal?>> _anchorPrice;
         private readonly SemaphoreSlim _buildLock = new(1, 1);
@@ -35,7 +43,7 @@ namespace AVMTradeReporter.Repository
         public PoolDepthIndex(IPoolRepository pools, decimal minFraction, IReadOnlyCollection<ulong> trustedAssetIds, Func<ulong, Task<decimal?>> anchorPrice)
         {
             _pools = pools;
-            _minFraction = minFraction;
+            _minFraction = (double)minFraction;
             _trustedAssetIds = trustedAssetIds;
             _anchorPrice = anchorPrice;
         }
@@ -43,23 +51,32 @@ namespace AVMTradeReporter.Repository
         /// <summary>Which series of the pair <paramref name="aId"/> &lt; <paramref name="bId"/> a trade in the pool may write.</summary>
         public async Task<Gate> CheckAsync(string poolAddress, ulong aId, ulong bId)
         {
-            var pool = _pools.GetCachedPool(poolAddress);
-            if (pool == null || !TryGetReserves(pool, out var first, out var second, out var realFirst, out var realSecond)) return Gate.Open;
-            // the trade's assets are not the pool's: nothing to compare
-            if (Math.Min(first, second) != aId || Math.Max(first, second) != bId) return Gate.Open;
-            var (realA, realB) = first == aId ? (realFirst, realSecond) : (realSecond, realFirst);
-
             var snapshot = await GetSnapshotAsync();
+            Depth depth;
+            var pool = _pools.GetCachedPool(poolAddress);
+            if (pool == null)
+            {
+                // Not loaded yet: the first trades of a new pool run beside its creation. Its size is unknown, and a high or low
+                // once written stays, so it has to wait where an established pool exists - a new asset or pair has none.
+                depth = default;
+            }
+            else
+            {
+                if (ScamRatingPolicy.ShouldZeroBalances(pool.ScamRating)) return Gate.Closed;
+                // the trade's assets are not the pool's, or its size cannot be told: nothing to judge by
+                if (PairOf(pool) != (aId, bId) || !TryMeasure(pool, out _, out depth)) return Gate.Open;
+            }
+
             return new Gate(
-                UsdA: IsUsdDeepEnough(snapshot, aId, bId, realB),
-                UsdB: IsUsdDeepEnough(snapshot, bId, aId, realA),
-                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || PairDepth(realA, realB) >= biggestPair * (double)_minFraction);
+                UsdA: IsUsdDeepEnough(snapshot, aId, bId, depth.InB),
+                UsdB: IsUsdDeepEnough(snapshot, bId, aId, depth.InA),
+                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || depth.InB >= biggestPair * _minFraction);
         }
 
-        private bool IsUsdDeepEnough(Snapshot snapshot, ulong assetId, ulong counterId, decimal realCounter)
+        private bool IsUsdDeepEnough(Snapshot snapshot, ulong assetId, ulong counterId, double depthInCounter)
         {
             if (!snapshot.AnchorPrices.TryGetValue(counterId, out var counterPrice)) return true; // writes no USD candle anyway
-            return !snapshot.BiggestByAsset.TryGetValue(assetId, out var biggest) || realCounter * counterPrice >= biggest * _minFraction;
+            return !snapshot.BiggestByAsset.TryGetValue(assetId, out var biggest) || depthInCounter * counterPrice >= biggest * _minFraction;
         }
 
         private async Task<Snapshot> GetSnapshotAsync()
@@ -89,50 +106,64 @@ namespace AVMTradeReporter.Repository
 
         private async Task<Snapshot> BuildAsync()
         {
-            var prices = new Dictionary<ulong, decimal>();
+            var prices = new Dictionary<ulong, double>();
             foreach (var id in _trustedAssetIds)
             {
-                if (await _anchorPrice(id) is > 0 and var price) prices[id] = price;
+                if (await _anchorPrice(id) is > 0 and var price) prices[id] = (double)price;
             }
 
-            var byAsset = new Dictionary<ulong, decimal>();
+            var byAsset = new Dictionary<ulong, double>();
             var byPair = new Dictionary<(ulong, ulong), double>();
             foreach (var address in _pools.GetAllPoolAddresses())
             {
                 var pool = _pools.GetCachedPool(address);
-                // a price wall or an out-of-range pool holds its whole balance on one side: it is no market to measure others by
-                if (pool == null || pool.HasZeroWidthPriceRange || pool.IsDepletedSingleSided) continue;
-                if (!TryGetReserves(pool, out var first, out var second, out var realFirst, out var realSecond)) continue;
+                // a price wall is an order, not a market
+                if (pool == null || pool.HasZeroWidthPriceRange || PairOf(pool) is not { } pair) continue;
+                if (!TryMeasure(pool, out var smaller, out _)) continue;
 
-                RaiseTo(byAsset, first, second, realSecond);
-                RaiseTo(byAsset, second, first, realFirst);
-                var pair = first < second ? (first, second) : (second, first);
-                var depth = PairDepth(realFirst, realSecond);
-                if (depth > 0 && (!byPair.TryGetValue(pair, out var biggest) || depth > biggest)) byPair[pair] = depth;
+                if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
+                if (prices.TryGetValue(pair.A, out var priceA)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
+                RaiseTo(byPair, pair, smaller.InB);
             }
             return new Snapshot(DateTimeOffset.UtcNow, prices, byAsset, byPair);
-
-            void RaiseTo(Dictionary<ulong, decimal> target, ulong assetId, ulong counterId, decimal realCounter)
-            {
-                if (!prices.TryGetValue(counterId, out var price)) return;
-                var usd = realCounter * price;
-                if (usd > 0 && (!target.TryGetValue(assetId, out var biggest) || usd > biggest)) target[assetId] = usd;
-            }
         }
 
-        private static bool TryGetReserves(Pool pool, out ulong first, out ulong second, out decimal realFirst, out decimal realSecond)
+        private static void RaiseTo<TKey>(Dictionary<TKey, double> target, TKey key, double value) where TKey : notnull
         {
-            first = pool.AssetIdA ?? 0;
-            second = pool.AssetIdB ?? 0;
-            realFirst = realSecond = 0;
-            if (!pool.AssetIdA.HasValue || !pool.AssetIdB.HasValue || first == second) return false;
+            if (value > 0 && (!target.TryGetValue(key, out var biggest) || value > biggest)) target[key] = value;
+        }
+
+        /// <summary>The pool's assets in the order the candles use (lower id first), null when it has no two distinct assets.</summary>
+        private static (ulong A, ulong B)? PairOf(Pool pool)
+        {
+            if (pool.AssetIdA is not { } first || pool.AssetIdB is not { } second || first == second) return null;
+            return first < second ? (first, second) : (second, first);
+        }
+
+        /// <summary>
+        /// Values both sides of the pool at its own price. False when that is not possible: unresolved decimals, or reserves that
+        /// are not known (a tick pool whose boxes could not be read is stored with 0 / 0).
+        /// </summary>
+        private static bool TryMeasure(Pool pool, out Depth smaller, out Depth larger)
+        {
+            smaller = larger = default;
             // Biatec keeps its amounts in a fixed scale; elsewhere amounts without decimals are off by powers of ten
             if (pool.Protocol != DEXProtocol.Biatec && (!pool.AssetADecimals.HasValue || !pool.AssetBDecimals.HasValue)) return false;
-            realFirst = pool.RealAmountA;
-            realSecond = pool.RealAmountB;
+            var first = (double)pool.RealAmountA;
+            var second = (double)pool.RealAmountB;
+            if (first <= 0 && second <= 0) return false;
+            var virtualFirst = (double)pool.VirtualAmountA;
+            var virtualSecond = (double)pool.VirtualAmountB;
+            if (virtualFirst <= 0 || virtualSecond <= 0) return false;
+
+            var reversed = pool.AssetIdA > pool.AssetIdB;
+            var (realA, realB) = reversed ? (second, first) : (first, second);
+            var priceOfA = reversed ? virtualFirst / virtualSecond : virtualSecond / virtualFirst; // B per A
+            var sideAInB = realA * priceOfA;
+            var (low, high) = sideAInB < realB ? (sideAInB, realB) : (realB, sideAInB);
+            smaller = new Depth(low / priceOfA, low);
+            larger = new Depth(high / priceOfA, high);
             return true;
         }
-
-        private static double PairDepth(decimal realA, decimal realB) => Math.Sqrt((double)realA * (double)realB);
     }
 }
