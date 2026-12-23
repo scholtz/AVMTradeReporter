@@ -9,7 +9,7 @@ namespace AVMTradeReporter.Repository
     /// <see cref="Model.Configuration.AppConfiguration.OhlcMinPoolDepthFraction"/>).
     ///
     /// Both sides of a pool are valued at the pool's own price: in the TRUSTED asset of the other side (times its USD price)
-    /// for the USD series of an asset, in the pair's second asset for the pair series. In a full-range pool the two sides are
+    /// for the USD series of an asset; see <see cref="PairDepth"/> for the pair series. In a full-range pool the two sides are
     /// worth the same; a concentrated pool near the edge of its range, or a price wall, holds nearly everything on one side.
     /// Hence the two readings:
     /// - the pool of the trade counts with its LARGER side: a million ALGO waiting at the range edge is no dust pool;
@@ -35,12 +35,12 @@ namespace AVMTradeReporter.Repository
 
         private readonly IPoolRepository _pools;
         private readonly double _minFraction;
-        private readonly IReadOnlyCollection<ulong> _trustedAssetIds;
+        private readonly IReadOnlySet<ulong> _trustedAssetIds;
         private readonly Func<ulong, Task<decimal?>> _anchorPrice;
         private readonly SemaphoreSlim _buildLock = new(1, 1);
         private volatile Snapshot? _snapshot;
 
-        public PoolDepthIndex(IPoolRepository pools, decimal minFraction, IReadOnlyCollection<ulong> trustedAssetIds, Func<ulong, Task<decimal?>> anchorPrice)
+        public PoolDepthIndex(IPoolRepository pools, decimal minFraction, IReadOnlySet<ulong> trustedAssetIds, Func<ulong, Task<decimal?>> anchorPrice)
         {
             _pools = pools;
             _minFraction = (double)minFraction;
@@ -49,11 +49,11 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>Which series of the pair <paramref name="aId"/> &lt; <paramref name="bId"/> a trade in the pool may write.</summary>
-        public async Task<Gate> CheckAsync(string poolAddress, ulong aId, ulong bId)
+        public async Task<Gate> CheckAsync(Trade trade, ulong aId, ulong bId)
         {
             var snapshot = await GetSnapshotAsync();
             Depth depth;
-            var pool = _pools.GetCachedPool(poolAddress);
+            var pool = _pools.GetCachedPool(trade.PoolAddress);
             if (pool == null)
             {
                 // Not loaded yet: the first trades of a new pool run beside its creation. Its size is unknown, and a high or low
@@ -64,13 +64,25 @@ namespace AVMTradeReporter.Repository
             {
                 if (ScamRatingPolicy.ShouldZeroBalances(pool.ScamRating)) return Gate.Closed;
                 // the trade's assets are not the pool's, or its size cannot be told: nothing to judge by
-                if (PairOf(pool) != (aId, bId) || !TryMeasure(pool, out _, out depth)) return Gate.Open;
+                if (PairOf(pool) != (aId, bId) || !TryMeasure(AtTradeTime(pool, trade), out _, out depth)) return Gate.Open;
             }
 
             return new Gate(
                 UsdA: IsUsdDeepEnough(snapshot, aId, bId, depth.InB),
                 UsdB: IsUsdDeepEnough(snapshot, bId, aId, depth.InA),
-                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || depth.InB >= biggestPair * _minFraction);
+                Pair: !snapshot.BiggestByPair.TryGetValue((aId, bId), out var biggestPair) || PairDepth((aId, bId), depth) >= biggestPair * _minFraction);
+        }
+
+        /// <summary>
+        /// One number to compare the pools of a pair by, whatever price each of them has. In the trusted asset when the pair has
+        /// one, else the geometric mean of both sides: an amount of an untrusted token alone proves nothing - a pool of 0.01 ALGO
+        /// and 200 million of a worthless token would otherwise be the biggest of its pair.
+        /// </summary>
+        private double PairDepth((ulong A, ulong B) pair, Depth depth)
+        {
+            if (_trustedAssetIds.Contains(pair.A)) return depth.InA;
+            if (_trustedAssetIds.Contains(pair.B)) return depth.InB;
+            return Math.Sqrt(depth.InA) * Math.Sqrt(depth.InB);
         }
 
         private bool IsUsdDeepEnough(Snapshot snapshot, ulong assetId, ulong counterId, double depthInCounter)
@@ -123,7 +135,7 @@ namespace AVMTradeReporter.Repository
 
                 if (prices.TryGetValue(pair.B, out var priceB)) RaiseTo(byAsset, pair.A, smaller.InB * priceB);
                 if (prices.TryGetValue(pair.A, out var priceA)) RaiseTo(byAsset, pair.B, smaller.InA * priceA);
-                RaiseTo(byPair, pair, smaller.InB);
+                RaiseTo(byPair, pair, PairDepth(pair, smaller));
             }
             return new Snapshot(DateTimeOffset.UtcNow, prices, byAsset, byPair);
         }
@@ -141,6 +153,34 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
+        /// The pool with the reserves the trade left behind. After an outage hours of old trades are replayed against pools
+        /// already refreshed from the chain: a pool drained since was no dust pool then, and a candle not written now never is.
+        /// Tick pools do not report reserves; they are taken as they are.
+        /// </summary>
+        private static Pool AtTradeTime(Pool pool, Trade trade)
+        {
+            if (trade.A == 0 || trade.B == 0 || pool.AMMType == AMMType.TickBasedCLAMM) return pool;
+            return new Pool
+            {
+                AssetIdA = pool.AssetIdA,
+                AssetIdB = pool.AssetIdB,
+                AssetADecimals = pool.AssetADecimals,
+                AssetBDecimals = pool.AssetBDecimals,
+                Protocol = pool.Protocol,
+                AMMType = pool.AMMType,
+                A = trade.A,
+                B = trade.B,
+                StableA = trade.A,
+                StableB = trade.B,
+                Amplifier = pool.Amplifier,
+                WeightA = pool.WeightA,
+                WeightB = pool.WeightB,
+                PMin = pool.PMin,
+                PMax = pool.PMax,
+            };
+        }
+
+        /// <summary>
         /// Values both sides of the pool at its own price. False when that is not possible: unresolved decimals, or reserves that
         /// are not known (a tick pool whose boxes could not be read is stored with 0 / 0).
         /// </summary>
@@ -154,6 +194,11 @@ namespace AVMTradeReporter.Repository
             if (first <= 0 && second <= 0) return false;
             var virtualFirst = (double)pool.VirtualAmountA;
             var virtualSecond = (double)pool.VirtualAmountB;
+            if (pool.AMMType == AMMType.TickBasedCLAMM && pool.CurrentPrice is > 0 and var tickPrice)
+            {
+                // its virtual amounts are products of the real ones: 0 once a side is used up, while the price is still known
+                (virtualFirst, virtualSecond) = (1, (double)tickPrice);
+            }
             if (virtualFirst <= 0 || virtualSecond <= 0) return false;
 
             var reversed = pool.AssetIdA > pool.AssetIdB;

@@ -57,7 +57,7 @@ namespace AVMTradeReporterTests.Repository
             return _pools.StorePoolAsync(pool);
         }
 
-        private async Task<List<OHLCRepository.BucketSpec>> BucketsAsync(string pool, ulong assetIn, ulong amountIn, ulong assetOut, ulong amountOut, decimal fraction = 0.01m)
+        private async Task<List<OHLCRepository.BucketSpec>> BucketsAsync(string pool, ulong assetIn, ulong amountIn, ulong assetOut, ulong amountOut, decimal fraction = 0.01m, ulong reserveA = 0, ulong reserveB = 0)
         {
             var repo = new OHLCRepository(null!, null!, _assets, Options.Create(new AppConfiguration { OhlcMinPoolDepthFraction = fraction }), null, _pools);
             return (await repo.GetIntervalBuckets(new Trade
@@ -67,6 +67,8 @@ namespace AVMTradeReporterTests.Repository
                 AssetIdOut = assetOut,
                 AssetAmountIn = amountIn,
                 AssetAmountOut = amountOut,
+                A = reserveA,
+                B = reserveB,
                 Timestamp = DateTimeOffset.Parse("2026-12-22T02:30:00Z"),
                 TradeState = TxState.Confirmed,
             })).ToList();
@@ -122,6 +124,41 @@ namespace AVMTradeReporterTests.Repository
 
             Assert.That(PairSeries(await BucketsAsync("BIG", Vote, 1_000_000, Folks, 6_700)), Is.True);
             Assert.That(PairSeries(await BucketsAsync("DUST", Vote, 1_000_000, Folks, 7_700)), Is.False);
+        }
+
+        [TestCase(Algo)]
+        [TestCase(Folks)]
+        public async Task PoolOfWorthlessTokens_IsNoYardstickForThePair(ulong counter)
+        {
+            const ulong token = 9_999_999_999UL;
+            await SetAssetAsync(token, 0m);
+            await AddPoolAsync("REAL", counter, 10_000, token, 1_000_000);
+            // equal sides at its own absurd price
+            await AddPoolAsync("ABSURD", counter, 0.01m, token, 200_000_000);
+
+            Assert.That(PairSeries(await BucketsAsync("REAL", counter, 1_000_000, token, 100_000_000)), Is.True);
+        }
+
+        [Test]
+        public async Task UsedUpDustTickPool_WritesNoCandle()
+        {
+            await AddPoolAsync("BIG", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("USEDUP", Algo, 0, Usdc, 0.05m, TickPool(0.112m));
+
+            Assert.That(await OffMarketAlgoAsync("USEDUP"), Is.Empty);
+        }
+
+        [Test]
+        public async Task ReplayedTrade_IsJudgedByTheReservesOfItsTime()
+        {
+            await AddPoolAsync("NEWMAIN", Algo, 1_000_000, Usdc, 100_000);
+            await AddPoolAsync("DRAINED", Algo, 1, Usdc, 0.1m);
+
+            var then = await BucketsAsync("DRAINED", Algo, 1_000_000, Usdc, 100_000, reserveA: 900_000_000_000, reserveB: 90_000_000_000);
+            var now = await BucketsAsync("DRAINED", Algo, 1_000_000, Usdc, 100_000, reserveA: 1_000_000, reserveB: 100_000);
+
+            Assert.That(then.Count, Is.EqualTo(3 * OHLCRepository.Intervals.Length));
+            Assert.That(now, Is.Empty);
         }
 
         [Test]

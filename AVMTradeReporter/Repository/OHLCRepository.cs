@@ -230,7 +230,7 @@ namespace AVMTradeReporter.Repository
             var writePairSeries = true;
             if (_poolDepths != null)
             {
-                var gate = await _poolDepths.CheckAsync(trade.PoolAddress, aId, bId);
+                var gate = await _poolDepths.CheckAsync(trade, aId, bId);
                 if (!gate.UsdA) usdPriceBase = null;
                 if (!gate.UsdB) usdPriceQuote = null;
                 writePairSeries = gate.Pair;
