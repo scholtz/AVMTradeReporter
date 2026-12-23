@@ -78,13 +78,13 @@ namespace AVMTradeReporter.Models.Data
         public DateTimeOffset? LastUpdated { get; set; }
 
         /// <summary>
-        /// Place in time (OHLCRepository.TradeOrder) of the trade that set <see cref="Open"/>. Trades can be written out of order (batches run side by
-        /// side), so a candle remembers which trades its open and close belong to. Null in candles written before 2026-12-23.
+        /// Place on the chain (OHLCRepository.TradeOrder) of the trade that set <see cref="Open"/>. Trades can be written out of
+        /// order (batches run side by side), so a candle remembers which trades its open and close belong to. Null in candles written before 2026-12-23.
         /// </summary>
         public long? OpenAt { get; set; }
 
         /// <summary>
-        /// Place in time (OHLCRepository.TradeOrder) of the trade that set <see cref="Close"/>, see <see cref="OpenAt"/>.
+        /// Place on the chain (OHLCRepository.TradeOrder) of the trade that set <see cref="Close"/>, see <see cref="OpenAt"/>.
         /// </summary>
         public long? CloseAt { get; set; }
     }

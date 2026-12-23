@@ -20,18 +20,18 @@ namespace AVMTradeReporterTests.Repository
         private OHLCRepository _repo = new(null!, null!);
 
         [Test]
-        public void TradeOrder_GoesByTimeThenByPlaceInTheBlock()
+        public void TradeOrder_GoesByBlockThenByPlaceInIt()
         {
-            var second = DateTimeOffset.Parse("2026-12-22T10:00:00Z");
+            var second = DateTimeOffset.Parse("2026-12-22T10:00:00Z"); // two blocks may share a timestamp
             var inOrder = new[]
             {
-                new Trade { Timestamp = second },
-                new Trade { Timestamp = second, TxnIndex = 3, EventIndex = 250 },
-                new Trade { Timestamp = second, TxnIndex = 40, EventIndex = 1 },
-                new Trade { Timestamp = second, TxnIndex = 40, EventIndex = 2 },
-                new Trade { Timestamp = second, TxnIndex = ulong.MaxValue, EventIndex = uint.MaxValue },
-                new Trade { Timestamp = second.AddSeconds(1) },
-                new Trade { Timestamp = DateTimeOffset.Parse("2100-01-01T00:00:00Z") },
+                new Trade { Timestamp = second, BlockId = 68_000_000 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 3, EventIndex = 250 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 40, EventIndex = 1 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 40, EventIndex = 2 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = ulong.MaxValue, EventIndex = uint.MaxValue },
+                new Trade { Timestamp = second, BlockId = 68_000_001, TxnIndex = 3 },
+                new Trade { Timestamp = second, BlockId = ulong.MaxValue },
             };
 
             Assert.That(inOrder.Select(OHLCRepository.TradeOrder), Is.Ordered.Ascending);

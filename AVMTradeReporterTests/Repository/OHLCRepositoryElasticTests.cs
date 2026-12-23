@@ -24,6 +24,7 @@ namespace AVMTradeReporterTests.Repository
             AssetAmountIn = 1,
             AssetAmountOut = price,
             Timestamp = Hour.AddMinutes(minute),
+            BlockId = 68_000_000UL + 20 * (ulong)minute,
             TradeState = TxState.Confirmed,
         };
 

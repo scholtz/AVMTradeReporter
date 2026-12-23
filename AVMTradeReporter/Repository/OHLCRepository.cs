@@ -351,17 +351,17 @@ namespace AVMTradeReporter.Repository
         }
 
         /// <summary>
-        /// Sorts trades by time and, as all trades of a block share its timestamp (whole seconds), by their place in the block.
-        /// Only for trades with a timestamp; others write no candle.
+        /// Sorts trades by block and by their place in it. Not by timestamp: all trades of a block share it, and so may two blocks.
         /// </summary>
         internal static long TradeOrder(Trade trade) =>
-            trade.Timestamp!.Value.ToUnixTimeSeconds() * 1_000_000_000L
+            (long)Math.Min(trade.BlockId, 9_000_000_000UL) * 1_000_000_000L
             + (long)Math.Min(trade.TxnIndex ?? 0, 99_999UL) * 10_000L
             + Math.Min(trade.EventIndex ?? 0, 9_999U);
 
         /// <summary>
-        /// Adds a trade to its candle. Open and close go by the time of the trade, not by the order of the writes: batches are
-        /// written side by side, and the trades of a new pool wait until it is loaded. Candles without the times (older ones) keep their open and take the next close.
+        /// Adds a trade to its candle. Open and close go by the place of the trade on the chain, not by the order of the writes: batches are
+        /// written side by side, and the trades of a new pool wait until it is loaded. Candles
+        /// without these places (older ones) keep their open and take the next close.
         /// </summary>
         private const string UpdateScript =
             "if (ctx._source.open == null || ctx._source.open == 0 || (ctx._source.openAt != null && params.t < ctx._source.openAt)) { ctx._source.open = params.p; ctx._source.openAt = params.t; }" +
