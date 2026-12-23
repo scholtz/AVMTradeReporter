@@ -218,9 +218,10 @@ namespace AVMTradeReporter.Repository
                         }
 
                         // Update pools from all confirmed trades in background
+                        var poolUpdates = Task.CompletedTask;
                         if (successfulTrades.Count > 0)
                         {
-                            _ = Task.Run(async () =>
+                            poolUpdates = Task.Run(async () =>
                             {
                                 foreach (var trade in successfulTrades)
                                 {
@@ -234,8 +235,27 @@ namespace AVMTradeReporter.Repository
                         {
                             _ = Task.Run(async () =>
                             {
+                                // The size of its pool decides whether a trade writes candles, so the trades of a pool that is
+                                // just being created wait for it - they alone: a late trade would overwrite a newer close.
+                                var ofNewPools = new List<Trade>();
+                                var newPools = new HashSet<string>();
                                 foreach (var trade in newlyCreatedTrades)
                                 {
+                                    if (newPools.Contains(trade.PoolAddress) || _poolRepository.GetCachedPool(trade.PoolAddress) == null)
+                                    {
+                                        newPools.Add(trade.PoolAddress); // its later trades stay behind its first
+                                        ofNewPools.Add(trade);
+                                    }
+                                    else await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
+                                }
+                                foreach (var trade in ofNewPools)
+                                {
+                                    // no longer than needed: the next batch writes this pool's candles as soon as it is cached
+                                    while (_poolRepository.GetCachedPool(trade.PoolAddress) == null && !poolUpdates.IsCompleted)
+                                    {
+                                        await Task.WhenAny(poolUpdates, Task.Delay(20, cancellationToken));
+                                        cancellationToken.ThrowIfCancellationRequested();
+                                    }
                                     await _ohlcRepository.UpdateFromTradeAsync(trade, cancellationToken);
                                 }
                             }, cancellationToken);

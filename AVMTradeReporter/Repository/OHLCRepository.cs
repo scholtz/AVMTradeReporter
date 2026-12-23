@@ -25,6 +25,7 @@ namespace AVMTradeReporter.Repository
         private readonly HashSet<ulong> _trustedAssetIds;
         private readonly decimal _trustedPriceBandFactor;
         private readonly IHubContext<BiatecScanHub>? _hubContext;
+        private readonly PoolDepthIndex? _poolDepths;
 
         internal static readonly (string code, TimeSpan span)[] Intervals = new[]
         {
@@ -38,7 +39,7 @@ namespace AVMTradeReporter.Repository
             ("1M", TimeSpan.FromDays(31))
         };
 
-        public OHLCRepository(ElasticsearchClient client, ILogger<OHLCRepository> logger, IAssetRepository? assetRepository = null, IOptions<AppConfiguration>? appConfig = null, IHubContext<BiatecScanHub>? hubContext = null)
+        public OHLCRepository(ElasticsearchClient client, ILogger<OHLCRepository> logger, IAssetRepository? assetRepository = null, IOptions<AppConfiguration>? appConfig = null, IHubContext<BiatecScanHub>? hubContext = null, IPoolRepository? poolRepository = null)
         {
             _elasticClient = client;
             _logger = logger;
@@ -50,6 +51,10 @@ namespace AVMTradeReporter.Repository
             _trustedAssetIds = new HashSet<ulong>(config.TrustedReferenceAssetIds) { 0UL, config.UsdReferenceAssetId };
             _trustedPriceBandFactor = config.OhlcTrustedPriceBandFactor;
             _hubContext = hubContext;
+            if (poolRepository != null && config.OhlcMinPoolDepthFraction > 0)
+            {
+                _poolDepths = new PoolDepthIndex(poolRepository, config.OhlcMinPoolDepthFraction, _trustedAssetIds, _usdReferenceAssetId, GetTrustedAnchorPriceAsync);
+            }
             CreateTemplateAsync().Wait();
         }
 
@@ -78,7 +83,9 @@ namespace AVMTradeReporter.Repository
                             {"volumeBase", new DoubleNumberProperty()},
                             {"volumeQuote", new DoubleNumberProperty()},
                             {"trades", new LongNumberProperty()},
-                            {"lastUpdated", new DateProperty()}
+                            {"lastUpdated", new DateProperty()},
+                            {"openAt", new LongNumberProperty()},
+                            {"closeAt", new LongNumberProperty()}
                         }
                     }
                 }
@@ -220,12 +227,26 @@ namespace AVMTradeReporter.Repository
                 && IsOutsideTrustedBand(price, anchorPriceA.Value / anchorPriceB.Value);
             if (pairRateOffMarket && usdPriceBase == null && usdPriceQuote == null) return result;
 
+            // Dust pools: swaps of a few cents in a near-empty pool print prices 3-20 % off the market, inside the band above.
+            // A pool too small against the biggest one of the asset (USD series) or of the pair (pair series) writes no candle.
+            var writePairSeries = true;
+            if (_poolDepths != null)
+            {
+                var gate = await _poolDepths.CheckAsync(trade, aId, bId, (anchorPriceA, anchorPriceB), assetA?.Params?.Decimals, assetB?.Params?.Decimals);
+                if (!gate.UsdA) usdPriceBase = null;
+                if (!gate.UsdB) usdPriceQuote = null;
+                writePairSeries = gate.Pair;
+            }
+
             var ts = trade.Timestamp.Value.ToUniversalTime();
             foreach (var (code, span) in Intervals)
             {
                 var bucketStart = GetBucketStart(ts, span);
-                var docIdAsset = $"{aId}-{bId}-{code}-asset-{bucketStart:yyyyMMddHHmmss}";
-                result.Add(new BucketSpec(code, bucketStart, docIdAsset, false, price, adjustedVolBase, adjustedVolQuote, aId, bId));
+                if (writePairSeries)
+                {
+                    var docIdAsset = $"{aId}-{bId}-{code}-asset-{bucketStart:yyyyMMddHHmmss}";
+                    result.Add(new BucketSpec(code, bucketStart, docIdAsset, false, price, adjustedVolBase, adjustedVolQuote, aId, bId));
+                }
 
                 // The USD reference asset itself is included (docId "{usd}-{usd}-...-usd-...")
                 // so its own USD price chart (e.g. USDC/USD) has data.
@@ -260,6 +281,9 @@ namespace AVMTradeReporter.Repository
             if (!_trustedAssetIds.Contains(assetId)) return null;
             return asset?.PriceUSD > 0 ? asset.PriceUSD : null;
         }
+
+        private async Task<decimal?> GetTrustedAnchorPriceAsync(ulong assetId) =>
+            GetTrustedAnchorPrice(assetId, _assetRepository == null ? null : await _assetRepository.GetAssetAsync(assetId));
 
         /// <summary>
         /// The band-guard reference price for an asset's own candles: its cached PriceUSD when
@@ -326,10 +350,43 @@ namespace AVMTradeReporter.Repository
             }
         }
 
+        /// <summary>
+        /// Sorts trades by block and by their place in it. Not by timestamp: all trades of a block share it, and so may two blocks.
+        /// </summary>
+        internal static long TradeOrder(Trade trade) =>
+            (long)Math.Min(trade.BlockId, 9_000_000_000UL) * 1_000_000_000L
+            + (long)Math.Min(trade.TxnIndex ?? 0, 99_999UL) * 10_000L
+            + Math.Min(trade.EventIndex ?? 0, 9_999U);
+
+        /// <summary>
+        /// Adds a trade to its candle. Open and close go by the place of the trade on the chain, not by the order of the writes: batches are
+        /// written side by side, and the trades of a new pool wait until it is loaded. Candles
+        /// without these places (older ones) keep their open and take the next close.
+        /// </summary>
+        private const string UpdateScript =
+            "if (ctx._source.open == null || ctx._source.open == 0 || (ctx._source.openAt != null && params.t < ctx._source.openAt)) { ctx._source.open = params.p; ctx._source.openAt = params.t; }" +
+            "if (ctx._source.high == null || ctx._source.high < params.p) { ctx._source.high = params.p; }" +
+            "if (ctx._source.low == null || ctx._source.low > params.p) { ctx._source.low = params.p; }" +
+            "if (ctx._source.closeAt == null || params.t >= ctx._source.closeAt) { ctx._source.close = params.p; ctx._source.closeAt = params.t; }" +
+            "ctx._source.volumeBase = (ctx._source.volumeBase == null ? 0 : ctx._source.volumeBase) + params.vb;" +
+            "ctx._source.volumeQuote = (ctx._source.volumeQuote == null ? 0 : ctx._source.volumeQuote) + params.vq;" +
+            "ctx._source.trades = (ctx._source.trades == null ? 0 : ctx._source.trades) + 1;" +
+            "ctx._source.lastUpdated = params.now;";
+
         public async Task UpdateFromTradeAsync(Trade trade, CancellationToken cancellationToken)
         {
             if (trade.TradeState != Models.Data.Enums.TxState.Confirmed) return;
-            var buckets = await GetIntervalBuckets(trade);
+            IEnumerable<BucketSpec> buckets;
+            try
+            {
+                buckets = await GetIntervalBuckets(trade);
+            }
+            catch (OverflowException ex)
+            {
+                // a price beyond decimal (19-decimal dust against a huge 0-decimal amount): it must not stop the trades behind it
+                _logger.LogDebug(ex, "Trade {txId} has no representable price, no candles written", trade.TxId);
+                return;
+            }
             if (!buckets.Any()) return;
 
             await PublishTicksAsync(buckets, trade, cancellationToken);
@@ -338,16 +395,9 @@ namespace AVMTradeReporter.Repository
 
             var bulkRequest = new BulkRequest("ohlc") { Operations = new BulkOperationsCollection() };
             var now = DateTimeOffset.UtcNow.UtcDateTime;
+            var tradedAt = TradeOrder(trade);
             foreach (var b in buckets)
             {
-                var script = "if (ctx._source.open == null) { ctx._source.open = params.p; } else if (ctx._source.open == 0) { ctx._source.open = params.p; }" +
-                             "if (ctx._source.high == null || ctx._source.high < params.p) { ctx._source.high = params.p; }" +
-                             "if (ctx._source.low == null || ctx._source.low > params.p) { ctx._source.low = params.p; }" +
-                             "ctx._source.close = params.p;" +
-                             "ctx._source.volumeBase = (ctx._source.volumeBase == null ? 0 : ctx._source.volumeBase) + params.vb;" +
-                             "ctx._source.volumeQuote = (ctx._source.volumeQuote == null ? 0 : ctx._source.volumeQuote) + params.vq;" +
-                             "ctx._source.trades = (ctx._source.trades == null ? 0 : ctx._source.trades) + 1;" +
-                             "ctx._source.lastUpdated = params.now;";
                 var upsert = new OHLC
                 {
                     AssetIdA = b.AssetIdA,
@@ -362,7 +412,9 @@ namespace AVMTradeReporter.Repository
                     VolumeBase = b.VolumeBase,
                     VolumeQuote = b.VolumeQuote,
                     Trades = 1,
-                    LastUpdated = b.BucketStart
+                    LastUpdated = b.BucketStart,
+                    OpenAt = tradedAt,
+                    CloseAt = tradedAt
                 };
                 bulkRequest.Operations.Add(new BulkUpdateOperation<OHLC, object>(upsert)
                 {
@@ -370,13 +422,14 @@ namespace AVMTradeReporter.Repository
                     Index = "ohlc",
                     Script = new Script
                     {
-                        Source = script,
+                        Source = UpdateScript,
                         Params = new Dictionary<string, object>
                         {
                             {"p", (double)b.Price},
                             {"vb", (double)b.VolumeBase},
                             {"vq", (double)b.VolumeQuote},
-                            {"now", now}
+                            {"now", now},
+                            {"t", tradedAt}
                         }
                     },
                     Upsert = upsert

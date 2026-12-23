@@ -67,7 +67,7 @@ namespace AVMTradeReporter.Processors.SWAP
                         {
                             // first tx is return tx to the deposit
                             // to asa
-                            AssetAmountIn = inAssetTransferTx.AssetAmount - outPayTransferTx.AssetAmount;
+                            AssetAmountIn = SwapDeposit.Net(inAssetTransferTx.AssetAmount, outPayTransferTx.AssetAmount);
                         }
 
                         var inner2 = current.Detail.InnerTxns.LastOrDefault()?.Tx;
@@ -106,7 +106,7 @@ namespace AVMTradeReporter.Processors.SWAP
                         {
                             // first tx is return tx to the deposit
                             // to asa
-                            AssetAmountIn = inPayTx.Amount ?? 0 - outPayTransferTx.Amount ?? 0;
+                            AssetAmountIn = SwapDeposit.Net(inPayTx.Amount ?? 0, outPayTransferTx.Amount ?? 0);
                         }
 
                         var inner2 = current.Detail.InnerTxns.LastOrDefault()?.Tx;

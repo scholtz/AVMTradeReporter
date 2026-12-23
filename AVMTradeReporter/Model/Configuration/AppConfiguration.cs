@@ -150,6 +150,14 @@ namespace AVMTradeReporter.Model.Configuration
         public decimal OhlcTrustedPriceBandFactor { get; set; } = 1.5m;
 
         /// <summary>
+        /// Smallest pool whose trades may write OHLC candles, as a fraction of the biggest pool: of all pools of the asset
+        /// against a trusted asset for its USD series, of all pools of the pair for the pair series. Cent-sized swaps in
+        /// smaller pools print prices off the market that become a candle's high or low. Values &lt;= 0 disable the rule.
+        /// Default 0.01 (1 %).
+        /// </summary>
+        public decimal OhlcMinPoolDepthFraction { get; set; } = 0.01m;
+
+        /// <summary>
         /// Display name of this deployment's native token (asset index 0), used for the synthesized
         /// native-token asset record. Each network/environment this service indexes has its own native
         /// token and its own name for it - e.g. "Algorand" on Algorand MainNet, "Testnet Algorand" on

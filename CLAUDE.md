@@ -201,6 +201,36 @@ untrusted-with-established-price + still-unpriced bootstrap cases),
 never-priced asset for the bootstrap case it was actually testing, added a
 dedicated established-price-gets-guarded-too test).
 
+## Stripy candles: check the trade amounts and the anchor price before blaming small pools
+
+2026-12-23 (issue #64), 85 % of ALGO's 4h candles and 74 % of FOLKS' had wicks over 5 %. Three causes, all inside
+the +-50 % outlier band, all to be kept fixed:
+
+- **A fixed-output swap returns change.** Its first inner transaction pays the unspent deposit back. The input is
+  `SwapDeposit.Net(deposit, refund)`; `a ?? 0 - b ?? 0` parses as `a ?? (0 - b ?? 0)` and drops the refund. The print
+  was off by the trader's slippage setting (11 %), in the asset's *biggest* pool.
+- **Stable swap pools are priced from `StableA/StableB`**, not `A/B`. Every event must move both
+  (`PoolReserveUpdater.SetReserves`); the chain refresh runs only every 24 h. A stale mALGO/ALGO pool overpriced mALGO
+  by 27 %, and as a trusted anchor mALGO passed that on to ALGO.
+- **Dust pools.** `PoolDepthIndex`: a trade in a pool under `AppConfiguration.OhlcMinPoolDepthFraction` (1 %) of the
+  biggest pool writes no candle, price and volume. Measured per series: the USD series against the asset's biggest pool
+  with a trusted asset (FOLKS/ALGO prices FOLKS but not ALGO), the pair series against the pair's biggest pool. The
+  pool of the trade counts with its larger side, the yardstick with its smaller one - a one-sided CLAMM order is neither
+  dust nor a market. Unmeasurable pools pass; a pool that could not be loaded passes only where no other pool exists. Only a
+  program shared by 10+ pools sets a yardstick, else one fake contract (issue #59) could silence a major pair.
+
+`OhlcUsdRepairService` rebuilds USD candles from pair candles, which know none of this, so it must never run without its
+run-once marker (it is skipped when Redis is off, as in Algorand production).
+
+Candles are not written in trade order (batches run side by side, trades of a new pool wait for it), so open and close go
+by `openAt` / `closeAt` in the update script. A script error stops all candles and only logs: after changing it run
+`OHLCRepositoryElasticTests` against a throwaway Elasticsearch.
+
+How it was found: rebuild the candles from `api/trade` with the counter asset's own market price. Where the rebuilt
+candle has the stored wick, the trade amounts are wrong (compare with the reserves `a`/`b` of the trade); where it has
+not, the cached anchor price was wrong. Tests: `FixedOutputSwapRefundTests`, `StableSwapReservesFollowEventsTests`,
+`OHLCRepositoryPoolDepthTests`.
+
 ## OHLC history: a chart asks for a number of bars (`countback`), not a time window
 
 `GET /api/OHLC/history` takes the UDF parameter `countback`: the newest N bars that start

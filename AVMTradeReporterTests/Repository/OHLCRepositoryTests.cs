@@ -20,6 +20,25 @@ namespace AVMTradeReporterTests.Repository
         private OHLCRepository _repo = new(null!, null!);
 
         [Test]
+        public void TradeOrder_GoesByBlockThenByPlaceInIt()
+        {
+            var second = DateTimeOffset.Parse("2026-12-22T10:00:00Z"); // two blocks may share a timestamp
+            var inOrder = new[]
+            {
+                new Trade { Timestamp = second, BlockId = 68_000_000 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 3, EventIndex = 250 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 40, EventIndex = 1 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = 40, EventIndex = 2 },
+                new Trade { Timestamp = second, BlockId = 68_000_000, TxnIndex = ulong.MaxValue, EventIndex = uint.MaxValue },
+                new Trade { Timestamp = second, BlockId = 68_000_001, TxnIndex = 3 },
+                new Trade { Timestamp = second, BlockId = ulong.MaxValue },
+            };
+
+            Assert.That(inOrder.Select(OHLCRepository.TradeOrder), Is.Ordered.Ascending);
+            Assert.That(inOrder.Select(OHLCRepository.TradeOrder), Is.Unique);
+        }
+
+        [Test]
         public async Task GetIntervalBuckets_BasicTrade_GeneratesAllBuckets()
         {
             // Sell 100 of asset 1 for 250 USDC (decimals 0 without an asset repository).

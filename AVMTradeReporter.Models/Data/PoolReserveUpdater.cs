@@ -39,16 +39,12 @@ namespace AVMTradeReporter.Models.Data
             }
             if (!IsDeltaTracked(pool, trade.A, trade.B))
             {
-                pool.A = trade.A;
-                pool.B = trade.B;
-                if (trade.L > 0) pool.L = trade.L;
+                SetReserves(pool, trade.A, trade.B, trade.L);
                 return;
             }
             if (trade.A > 0 || trade.B > 0)
             {
-                pool.A = trade.A;
-                pool.B = trade.B;
-                if (trade.L > 0) pool.L = trade.L;
+                SetReserves(pool, trade.A, trade.B, trade.L);
                 return;
             }
             Add(pool, trade.AssetIdIn, trade.AssetAmountIn);
@@ -129,18 +125,17 @@ namespace AVMTradeReporter.Models.Data
             {
                 pool.MarkEventApplied(liquidityEvent: true);
             }
+            // a one-sided deposit or withdrawal changes, and so reports, only one reserve: the other one is unchanged, not 0
+            var reserveA = liquidity.A == 0 && liquidity.B > 0 && AmountOf(pool.AssetIdA, liquidity, liquidity.AssetAmountA) == 0 ? pool.A ?? 0 : liquidity.A;
+            var reserveB = liquidity.B == 0 && liquidity.A > 0 && AmountOf(pool.AssetIdB, liquidity, liquidity.AssetAmountB) == 0 ? pool.B ?? 0 : liquidity.B;
             if (!IsDeltaTracked(pool, liquidity.A, liquidity.B))
             {
-                pool.A = liquidity.A;
-                pool.B = liquidity.B;
-                if (liquidity.L > 0) pool.L = liquidity.L;
+                SetReserves(pool, reserveA, reserveB, liquidity.L);
                 return;
             }
             if (liquidity.A > 0 || liquidity.B > 0)
             {
-                pool.A = liquidity.A;
-                pool.B = liquidity.B;
-                if (liquidity.L > 0) pool.L = liquidity.L;
+                SetReserves(pool, reserveA, reserveB, liquidity.L);
                 return;
             }
             if (liquidity.Direction == LiquidityDirection.DepositLiquidity)
@@ -152,6 +147,34 @@ namespace AVMTradeReporter.Models.Data
             {
                 Subtract(pool, liquidity.AssetIdA, liquidity.AssetAmountA);
                 Subtract(pool, liquidity.AssetIdB, liquidity.AssetAmountB);
+            }
+        }
+
+        /// <summary>
+        /// The amount of a pool's asset an event moved. A withdrawal lists what was paid out in that order, so a payout of asset B
+        /// alone stands first; the position counts only for a pool whose assets are not known.
+        /// </summary>
+        private static ulong AmountOf(ulong? assetId, Liquidity liquidity, ulong byPosition)
+        {
+            if (assetId is not { } id) return byPosition;
+            return (liquidity.AssetIdA == id ? liquidity.AssetAmountA : 0) + (liquidity.AssetIdB == id ? liquidity.AssetAmountB : 0);
+        }
+
+        /// <summary>
+        /// Overwrites the reserves with the absolute ones an event reports. A stable swap pool is priced from
+        /// <see cref="Pool.StableA"/> / <see cref="Pool.StableB"/>: they must follow every event too, or the pool keeps the
+        /// price of its last chain refresh for up to a day (issue #64: mALGO valued 27 % too high, and with it every ALGO/mALGO trade).
+        /// </summary>
+        private static void SetReserves(Pool pool, ulong a, ulong b, ulong l)
+        {
+            pool.A = a;
+            pool.B = b;
+            if (l > 0) pool.L = l;
+            if (pool.AMMType == AMMType.StableSwap)
+            {
+                // an event lists only the reserves that changed: 0 means "not reported", never "empty"
+                if (a > 0) pool.StableA = a;
+                if (b > 0) pool.StableB = b;
             }
         }
 

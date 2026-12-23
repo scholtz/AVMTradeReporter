@@ -76,7 +76,7 @@ namespace AVMTradeReporter.Processors.Liqudity
                 }
                 if (inner2 is PaymentTransaction outPayTransferTx2)
                 {
-                    assetAAmount = outPayTransferTx2.Amount ?? 0;
+                    assetBAmount = outPayTransferTx2.Amount ?? 0;
                 }
                 if (assetLPId == assetAId || assetLPId == assetBId)
                 {
